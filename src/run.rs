@@ -1,87 +1,76 @@
-//! One job, from its files to its results.
+//! The caller's side of one job: what it is, and sending what the service does not have.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use crate::{
     cli::RunArgs,
+    client::{self, Link, talking},
     config::{Asked, Environment, Setup, is_inside},
     dockerfile,
     failure::{Doing, Failure, Result},
-    files::{self, RESULTS_DIR, Selection},
-    interrupt::{Active, Interrupts},
+    files::{self, Selection},
+    follow::{self, Followed, INTERRUPTED, NOBODY_READS, say},
+    places::Places,
     project::{self, Project},
-    runtime::{Container, Creating, Image, Runtime},
-    turn,
+    store,
+    wire::{self, CHUNK, Content, Entry, Gone, Kind, Known, Request, Spec, Submitting},
 };
 
 /// How many of the names that were left out are said.
 const NAMED: usize = 6;
-/// 128 and the number of the signal, as a shell says it.
-const INTERRUPTED: u8 = 130;
 
-fn say(line: &str) {
-    eprintln!("offload: {line}");
-}
-
-pub fn run(args: &RunArgs) -> Result<u8> {
+pub fn run(places: &Places, args: &RunArgs) -> Result<u8> {
     if let Some(outside) = args.out.iter().find(|path| !is_inside(path)) {
         return Err(Failure::OutOutside(outside.clone()));
     }
-    let interrupts = Interrupts::listen()?;
-    match job(args, &interrupts) {
-        Err(Failure::Interrupted) => Ok(INTERRUPTED),
-        ended => ended,
-    }
-}
-
-fn job(args: &RunArgs, interrupts: &Interrupts) -> Result<u8> {
     let project = project::find(asked(args))?;
-    let runtime = Runtime::find()?;
     let chosen = files::collect(&project.root, &project.config.files, say)?;
     if let Some(line) = left_out_line(&chosen.left_out) {
         say(&line);
     }
-    let image = environment(&runtime, &project, &chosen, args.verbose, interrupts)?;
-    interrupts.check()?;
+    let root = project.root.clone();
+    let spec = describe(args, project, &chosen)?;
 
-    let id = job_id();
-    let container = runtime.create(&Creating {
-        image: &image,
-        name: &format!("offload-{id}"),
-        arch: project.config.arch.as_deref(),
-        workdir: &image.workdir.join(&project.inside),
-        env: &args.env,
-        command: &args.command,
-    })?;
-    let ended = in_container(&container, &image, &project, &chosen, args, &id, interrupts);
-    container.remove();
-    ended
+    let accepted = stop_on_interrupt(places)?;
+    let mut link = client::reach(places)?;
+    let id = submit(&mut link, spec, &root)?;
+    *accepted.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
+    // Only now can a Ctrl-C stop it, so only now may it run.
+    wire::send(&mut link.output, &Known).doing(talking)?;
+    match follow::follow(&mut link.input, &id, &root)? {
+        Followed::Ended(outcome) => Ok(follow::code_of(outcome)),
+        Followed::NobodyReads => {
+            client::stop(places, &id)?;
+            Ok(NOBODY_READS)
+        }
+    }
 }
 
-fn in_container(
-    container: &Container,
-    image: &Image,
-    project: &Project,
-    chosen: &Selection,
-    args: &RunArgs,
-    id: &str,
-    interrupts: &Interrupts,
-) -> Result<u8> {
-    let all: BTreeSet<&PathBuf> = chosen.source.iter().chain(&chosen.included).collect();
-    container.put(&project.root, &all, image)?;
-    interrupts.check()?;
-    let code = interrupts.during(Active::Container(container.clone()), || container.start())?;
-    interrupts.check()?;
-    if !args.out.is_empty() {
-        keep_results(container, &image.workdir, &project.root, &args.out, id)?;
-    }
-    Ok(code)
+/// On Ctrl-C, stop the job that is named in the answer. The service then says that it ended. Before there is
+/// one, only this program is there to end.
+fn stop_on_interrupt(places: &Places) -> Result<Arc<Mutex<Option<String>>>> {
+    let accepted = Arc::new(Mutex::new(None::<String>));
+    let (places, job) = (places.clone(), accepted.clone());
+    ctrlc::set_handler(move || {
+        let accepted = job.lock().unwrap_or_else(PoisonError::into_inner);
+        // Still locked, so that the job is not said to be known on the way out.
+        let Some(id) = accepted.clone() else { process::exit(INTERRUPTED.into()) };
+        drop(accepted);
+        if let Err(failure) = client::stop(&places, &id) {
+            say(&format!("the job {id} could not be stopped: {failure}"));
+            process::exit(INTERRUPTED.into());
+        }
+    })
+    .map_err(|error| Failure::Runtime { doing: "listening for Ctrl-C", said: error.to_string() })?;
+    Ok(accepted)
 }
 
 fn asked(args: &RunArgs) -> Asked {
@@ -93,98 +82,129 @@ fn asked(args: &RunArgs) -> Asked {
     }
 }
 
-/// Have the environment built, or found as it was built before.
-fn environment(
-    runtime: &Runtime,
-    project: &Project,
-    chosen: &Selection,
-    verbose: bool,
-    interrupts: &Interrupts,
-) -> Result<Image> {
-    let staged = tempfile::tempdir().doing(|| "no temporary folder".into())?;
-    let context = staged.path().join("context");
-    fs::create_dir(&context).doing(|| "the build has no folder".into())?;
-    let (dockerfile, text) = match &project.config.environment {
+fn describe(args: &RunArgs, project: Project, chosen: &Selection) -> Result<Spec> {
+    let environment = match &project.config.environment {
         Environment::Dockerfile(path) => {
-            stage(&project.root, &context, chosen.source.iter())?;
             let path = project.root.join(path);
-            let text = fs::read_to_string(&path).doing(|| format!("{} could not be read", path.display()))?;
-            (path, text)
+            fs::read_to_string(&path).doing(|| format!("{} could not be read", path.display()))?
         }
         Environment::Image { image, setup } => {
-            let copied =
-                setup.as_ref().map_or_else(|| Ok(Vec::new()), |setup| setup_files(setup, &chosen.source))?;
-            stage(&project.root, &context, copied.into_iter())?;
-            let path = staged.path().join("Dockerfile");
-            let text = dockerfile::generate(image, setup.as_ref());
-            fs::write(&path, &text).doing(|| "the Dockerfile could not be written".into())?;
-            (path, text)
+            setup.as_ref().map_or(Ok(()), |setup| check_setup(setup, &chosen.source))?;
+            dockerfile::generate(image, setup.as_ref())
         }
     };
-    let _turn = turn::wait(&text, interrupts, say)?;
-    runtime.build(&dockerfile, &context, project.config.arch.as_deref(), verbose, interrupts)
-}
-
-/// The files setup may read: those it names, and those in the folders it names.
-fn setup_files<'a>(setup: &Setup, source: &'a BTreeSet<PathBuf>) -> Result<Vec<&'a PathBuf>> {
-    setup.files.iter().try_fold(Vec::new(), |mut all, named| {
-        let before = all.len();
-        all.extend(source.iter().filter(|file| file.starts_with(named)));
-        if all.len() == before { Err(Failure::SetupFileMissing(named.clone())) } else { Ok(all) }
+    let source = chosen.source.iter().map(|path| (path, false));
+    let entries = source
+        .chain(chosen.included.iter().map(|path| (path, true)))
+        .filter_map(|(path, included)| entry(&project.root, path, included).transpose())
+        .collect::<Result<_>>()?;
+    Ok(Spec {
+        project: project.root.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        root: project.root,
+        inside: project.inside,
+        environment,
+        arch: project.config.arch,
+        env: args.env.iter().filter_map(|asked| variable(asked)).collect(),
+        command: args.command.clone(),
+        out: args.out.iter().map(|path| plain(path)).collect(),
+        verbose: args.verbose,
+        entries,
     })
 }
 
-/// Copy files for the build to read. All get one time: when a file was last written is no reason to build
-/// again, only what is in it.
-fn stage<'a>(root: &Path, context: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
-    let when = UNIX_EPOCH + Duration::from_secs(946_684_800);
-    for file in files {
-        let (from, to) = (root.join(file), context.join(file));
-        let copying = || format!("{} could not be copied for the build", from.display());
-        if let Some(folder) = to.parent() {
-            fs::create_dir_all(folder).doing(copying)?;
-        }
-        let found = from.symlink_metadata().doing(copying)?;
-        if found.is_symlink() {
-            fs::read_link(&from)
-                .and_then(|to_what| std::os::unix::fs::symlink(to_what, &to))
-                .doing(copying)?;
-        } else if found.is_file() {
-            fs::copy(&from, &to).doing(copying)?;
-            // A file that may not be written cannot be given a time either; it then has its own.
-            let _ = fs::File::options().append(true).open(&to).and_then(|copy| copy.set_modified(when));
-        }
-    }
-    Ok(())
+/// The path without `./` in it.
+fn plain(path: &Path) -> PathBuf {
+    path.components().filter(|part| matches!(part, std::path::Component::Normal(_))).collect()
 }
 
-/// Copy the results into a folder of the job's own, which git does not see.
-fn keep_results(
-    container: &Container,
-    workdir: &Path,
-    root: &Path,
-    wanted: &[PathBuf],
-    id: &str,
-) -> Result<()> {
-    let results = root.join(RESULTS_DIR);
-    let kept = || format!("{} could not be written", results.display());
-    fs::create_dir_all(&results).doing(kept)?;
-    fs::write(results.join(".gitignore"), "*\n").doing(kept)?;
-    let mut any = false;
-    for path in wanted {
-        let path: PathBuf =
-            path.components().filter(|part| matches!(part, std::path::Component::Normal(_))).collect();
-        let into = path.parent().map_or_else(|| results.join(id), |folder| results.join(id).join(folder));
-        if container.take(&workdir.join(&path), &into)? {
-            any = true;
+fn variable(asked: &str) -> Option<(String, String)> {
+    if let Some((name, value)) = asked.split_once('=') {
+        return Some((name.to_owned(), value.to_owned()));
+    }
+    let value = env::var(asked);
+    if value.is_err() {
+        say(&format!("--env {asked}: it is not set here"));
+    }
+    value.ok().map(|value| (asked.to_owned(), value))
+}
+
+/// A file as it is now, or nothing when it is gone, or is no file: a socket is nobody's source.
+fn entry(root: &Path, path: &Path, included: bool) -> Result<Option<Entry>> {
+    let at = root.join(path);
+    let read = || -> io::Result<Option<Entry>> {
+        let found = at.symlink_metadata()?;
+        let content = if found.is_symlink() {
+            Content::Link { target: fs::read_link(&at)? }
+        } else if found.is_file() {
+            Content::File { hash: store::hash_of(&at)? }
         } else {
-            say(&format!("--out {}: the job left nothing there", path.display()));
+            return Ok(None);
+        };
+        let modified = u64::try_from(found.mtime()).unwrap_or(0);
+        Ok(Some(Entry { path: path.to_owned(), mode: found.mode() & 0o777, modified, included, content }))
+    };
+    match read() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.doing(|| format!("{} could not be read", at.display())),
+    }
+}
+
+/// Hand the job over, with the files the service asks for. Answers what it is called there.
+fn submit(link: &mut Link, spec: Spec, root: &Path) -> Result<String> {
+    let mut paths: Vec<PathBuf> = spec.entries.iter().map(|entry| entry.path.clone()).collect();
+    wire::send(&mut link.output, &Request::Submit(Box::new(spec))).doing(talking)?;
+    loop {
+        match wire::receive(&mut link.input).doing(talking)? {
+            Submitting::Accepted { id } => return Ok(id),
+            Submitting::Refused(problem) => return Err(Failure::Refused(problem)),
+            Submitting::Need(places) => {
+                let mut gone = BTreeSet::new();
+                for place in places {
+                    let path = paths
+                        .get(place)
+                        .ok_or_else(|| Failure::Refused("the service asks too much".into()))?;
+                    if !send_file(&mut link.output, &root.join(path))? {
+                        gone.insert(place);
+                    }
+                }
+                link.output.flush().doing(talking)?;
+                // The service forgets them too, and counts on from there.
+                paths = paths
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(at, _)| !gone.contains(at))
+                    .map(|(_, path)| path)
+                    .collect();
+            }
         }
     }
-    if any {
-        say(&format!("results in {RESULTS_DIR}/{id}/"));
+}
+
+/// Send what is in a file now, or that it is gone. Answers whether it was there.
+fn send_file(output: &mut impl Write, path: &Path) -> Result<bool> {
+    let reading = || format!("{} could not be read", path.display());
+    let mut file = match fs::File::open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return wire::send(output, &Gone).map(|()| false).doing(talking);
+        }
+        opened => opened.doing(reading)?,
+    };
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        let read = file.read(&mut buffer).doing(reading)?;
+        wire::write_frame(output, Kind::Chunk, &buffer[..read]).doing(talking)?;
+        if read == 0 {
+            return Ok(true);
+        }
     }
-    Ok(())
+}
+
+/// Setup can only read files that are sent, and says so before anything is.
+fn check_setup(setup: &Setup, source: &BTreeSet<PathBuf>) -> Result<()> {
+    match setup.files.iter().find(|named| !source.iter().any(|file| file.starts_with(named))) {
+        Some(missing) => Err(Failure::SetupFileMissing(missing.clone())),
+        None => Ok(()),
+    }
 }
 
 /// The same name in many places (`node_modules`) is said once, after what is there once: that is more likely
@@ -210,12 +230,6 @@ fn left_out_line(left_out: &BTreeSet<PathBuf>) -> Option<String> {
     (!names.is_empty()).then(|| format!("not included: {}{more}", names.join(", ")))
 }
 
-/// Short enough to type, and different for two jobs that start together.
-fn job_id() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    format!("{:x}-{:x}", now.as_millis() & 0xfff_ffff, process::id())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,13 +239,18 @@ mod tests {
     }
 
     #[test]
-    fn setup_reads_the_files_and_folders_it_names_and_no_other() {
-        let source = paths(&["a.lock", "a.toml", "sub/x", "subway"]);
-        let setup =
-            |files: &[&str]| Setup { run: String::new(), files: files.iter().map(PathBuf::from).collect() };
-        let found = setup_files(&setup(&["a.lock", "sub"]), &source).unwrap();
-        assert_eq!(found, [Path::new("a.lock"), Path::new("sub/x")]);
-        assert!(matches!(setup_files(&setup(&["b"]), &source), Err(Failure::SetupFileMissing(_))));
+    fn setup_may_name_files_and_folders_that_are_sent() {
+        let source = paths(&["a.lock", "sub/x", "subway"]);
+        let check = |files: &[&str]| {
+            check_setup(
+                &Setup { run: String::new(), files: files.iter().map(PathBuf::from).collect() },
+                &source,
+            )
+        };
+        assert!(check(&["a.lock", "sub"]).is_ok());
+        assert!(
+            matches!(check(&["a.lock", "s"]), Err(Failure::SetupFileMissing(path)) if path == Path::new("s"))
+        );
     }
 
     #[test]

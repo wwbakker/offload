@@ -2,8 +2,9 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -35,14 +36,79 @@ fn project(files: &[(&str, &str)]) -> TempDir {
     dir
 }
 
-fn offload(dir: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_offload"));
-    command.arg("run").args(args).current_dir(dir);
-    command
+/// A service of the test's own, which is started by the first job and ends with the test.
+struct Machine {
+    home: TempDir,
 }
 
-fn ran(dir: &Path, args: &[&str]) -> Output {
-    offload(dir, args).output().unwrap()
+impl Machine {
+    fn new(slots: usize) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("config")).unwrap();
+        fs::write(home.path().join("config/machine.toml"), format!("slots = {slots}")).unwrap();
+        Self { home }
+    }
+
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_offload"));
+        command.args(args).current_dir(dir).env("OFFLOAD_HOME", self.home.path());
+        command
+    }
+
+    fn run(&self, dir: &Path, args: &[&str]) -> Command {
+        self.command(dir, &[&["run"], args].concat())
+    }
+
+    fn ran(&self, dir: &Path, args: &[&str]) -> Output {
+        self.run(dir, args).output().unwrap()
+    }
+
+    fn told(&self, args: &[&str]) -> Output {
+        self.command(self.home.path(), args).output().unwrap()
+    }
+
+    /// The jobs, as id and state.
+    fn list(&self) -> Vec<(String, String)> {
+        let lines = text(&self.told(&["list"]).stdout);
+        let cells = |line: &str| line.split("  ").map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+        lines
+            .lines()
+            .map(cells)
+            .filter(|row| row.len() > 2)
+            .map(|row| (row[0].clone(), row[1].clone()))
+            .collect()
+    }
+
+    fn kill_service(&self, signal: &str) {
+        let Ok(pid) = fs::read_to_string(self.home.path().join("state/service.lock")) else { return };
+        let _ = Command::new("kill").args([signal, pid.trim()]).status();
+        until("the service is gone", || {
+            !Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success()
+        });
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.kill_service("-TERM");
+    }
+}
+
+fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let since = Instant::now();
+    while !holds() {
+        assert!(since.elapsed() < Duration::from_secs(25), "not after 25 seconds: {what}");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// A job that says `up` and goes on until it is stopped, or the file `/tmp/go` is in it.
+const LASTS: &str = "trap 'echo ending; exit 0' TERM; echo up; while [ ! -e /tmp/go ]; do sleep 0.1; done; echo went on; exit 4";
+
+fn containers(id: &str) -> String {
+    let runtime = runtime().unwrap();
+    let name = format!("name=offload-{id}");
+    text(&Command::new(runtime).args(["ps", "-aq", "--filter", &name]).output().unwrap().stdout)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -58,8 +124,10 @@ fn output_and_exit_code_are_the_commands_own() {
     if runtime().is_none() {
         return;
     }
+    let machine = Machine::new(8);
     let dir = project(&[("a", "from here")]);
-    let done = ran(dir.path(), &["--image", IMAGE, "--", "sh", "-c", "cat a; echo wrong >&2; exit 7"]);
+    let done =
+        machine.ran(dir.path(), &["--image", IMAGE, "--", "sh", "-c", "cat a; echo wrong >&2; exit 7"]);
     assert_eq!(done.status.code(), Some(7), "{done:?}");
     assert_eq!(text(&done.stdout), "from here");
     assert_eq!(text(&done.stderr), "wrong");
@@ -70,9 +138,10 @@ fn what_a_job_writes_is_not_seen_here_but_for_its_results() {
     if runtime().is_none() {
         return;
     }
+    let machine = Machine::new(8);
     let dir = project(&[("offload.toml", &image_config("")), ("a", "before")]);
     let script = "echo after > a; mkdir -p out/deep; echo result > out/deep/r; echo one > sole";
-    let done = ran(
+    let done = machine.ran(
         dir.path(),
         &["--out", "out/deep", "--out", "./sole", "--out", "nothing", "--", "sh", "-c", script],
     );
@@ -94,13 +163,14 @@ fn setup_runs_again_only_when_its_own_files_change() {
     if runtime().is_none() {
         return;
     }
+    let machine = Machine::new(8);
     // Different each time the tests run, so that nothing is left from the last.
     let unique = format!("{:?}", Instant::now());
     let config =
         image_config("[setup]\nrun = \"cat lock /proc/sys/kernel/random/uuid > made\"\nfiles = [\"lock\"]\n");
     let dir = project(&[("offload.toml", &config), ("lock", &unique), ("source", "1")]);
     let made = || {
-        let done = ran(dir.path(), &["--", "cat", "made"]);
+        let done = machine.ran(dir.path(), &["--", "cat", "made"]);
         assert!(done.status.success(), "{done:?}");
         text(&done.stdout)
     };
@@ -118,13 +188,14 @@ fn jobs_that_start_together_build_their_environment_once() {
     if runtime().is_none() {
         return;
     }
+    let machine = Machine::new(8);
     let setup =
         format!("sleep 1; echo '{:?}' > made; cat /proc/sys/kernel/random/uuid >> made", Instant::now());
     let config = image_config(&format!("[setup]\nrun = \"\"\"{setup}\"\"\"\n"));
     let checkouts = [(); 3].map(|()| project(&[("offload.toml", &config)]));
     let started = checkouts
         .each_ref()
-        .map(|dir| offload(dir.path(), &["--", "cat", "made"]).stdout(Stdio::piped()).spawn().unwrap());
+        .map(|dir| machine.run(dir.path(), &["--", "cat", "made"]).stdout(Stdio::piped()).spawn().unwrap());
     let [one, two, three] = started.map(|job| text(&job.wait_with_output().unwrap().stdout));
     assert!(!one.is_empty());
     assert_eq!([&two, &three], [&one, &one]);
@@ -135,6 +206,7 @@ fn a_dockerfile_says_the_place_and_the_user_and_does_not_see_what_is_included() 
     if runtime().is_none() {
         return;
     }
+    let machine = Machine::new(8);
     let dockerfile = format!(
         "FROM {IMAGE}\nRUN adduser -D -u 1234 someone\nWORKDIR /home/someone/app\nCOPY . /seen\nUSER someone\n"
     );
@@ -145,7 +217,7 @@ fn a_dockerfile_says_the_place_and_the_user_and_does_not_see_what_is_included() 
         ("sub/a", "x"),
     ]);
     let script = "pwd; id -u; cat ../.secret; echo; ls -A /seen; echo more >> a; touch ../new && cat a";
-    let done = ran(&dir.path().join("sub"), &["--", "sh", "-c", script]);
+    let done = machine.ran(&dir.path().join("sub"), &["--", "sh", "-c", script]);
     assert!(done.status.success(), "{done:?}");
     assert_eq!(
         text(&done.stdout),
@@ -159,45 +231,238 @@ fn what_keeps_a_job_from_running_is_told_apart_from_its_own_failure() {
     if runtime().is_none() {
         return;
     }
+    let machine = Machine::new(8);
     let dir = project(&[("a", "")]);
-    let none = ran(dir.path(), &["--", "true"]);
+    let none = machine.ran(dir.path(), &["--", "true"]);
     assert_eq!(none.status.code(), Some(125));
     assert!(text(&none.stderr).contains("nothing says what to run in"), "{none:?}");
 
     let dir = project(&[("offload.toml", &image_config("[setup]\nrun = \"echo why it failed; exit 3\""))]);
-    let unbuilt = ran(dir.path(), &["--", "true"]);
+    let unbuilt = machine.ran(dir.path(), &["--", "true"]);
     assert_eq!(unbuilt.status.code(), Some(125));
     assert!(text(&unbuilt.stderr).contains("why it failed"), "{unbuilt:?}");
 }
 
 #[test]
-fn a_job_that_is_stopped_leaves_no_container() {
-    let Some(runtime) = runtime() else { return };
+fn a_ctrl_c_lets_the_job_end_by_itself_and_leaves_no_container() {
+    if runtime().is_none() {
+        return;
+    }
+    let machine = Machine::new(8);
     let dir = project(&[]);
-    let marker = format!("offload-test-{}", std::process::id());
-    let script = format!("trap 'echo {marker} ending; exit 0' TERM; echo up; while :; do sleep 0.1; done");
-    let mut child = offload(dir.path(), &["--image", IMAGE, "--", "sh", "-c", &script])
+    let job = machine
+        .run(dir.path(), &["--image", IMAGE, "--", "sh", "-c", LASTS])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut output, &mut line).unwrap();
-    assert_eq!(line, "up\n");
+    until("it runs", || machine.list().iter().any(|(_, state)| state == "running"));
+    // Up to the trap.
+    thread::sleep(Duration::from_millis(500));
+    assert!(Command::new("kill").args(["-INT", &job.id().to_string()]).status().unwrap().success());
+    let done = job.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(130), "{done:?}");
+    assert_eq!(text(&done.stdout), "up\nending");
+    let (id, state) = machine.list().remove(0);
+    assert_eq!(state, "stopped");
+    assert_eq!(containers(&id), "");
+}
 
-    let started = Instant::now();
-    assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
-    while child.try_wait().unwrap().is_none() {
-        assert!(started.elapsed() < Duration::from_secs(20), "it did not stop");
-        thread::sleep(Duration::from_millis(50));
+#[test]
+fn a_job_goes_on_without_its_caller_and_can_be_picked_up() {
+    let Some(runtime) = runtime() else { return };
+    let machine = Machine::new(8);
+    let dir = project(&[]);
+    let script = format!("echo kept > result; {LASTS}");
+    let mut caller = machine
+        .run(dir.path(), &["--image", IMAGE, "--out", "result", "--", "sh", "-c", &script])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("it runs", || machine.list().iter().any(|(_, state)| state == "running"));
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+
+    let id = machine.list().remove(0).0;
+    let follower = machine.command(dir.path(), &["logs", &id]).stdout(Stdio::piped()).spawn().unwrap();
+    until("it can be told to go on", || {
+        let told =
+            Command::new(runtime).args(["exec", &format!("offload-{id}"), "touch", "/tmp/go"]).output();
+        told.unwrap().status.success()
+    });
+    let done = follower.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(4), "{done:?}");
+    assert_eq!(text(&done.stdout), "up\nwent on");
+    let result = dir.path().join(".offload").join(&id).join("result");
+    assert_eq!(fs::read_to_string(result).unwrap(), "kept\n");
+    assert_eq!(machine.told(&["logs", &id]).stdout, done.stdout, "also after it ended");
+    assert_eq!(machine.told(&["logs", "nosuch"]).status.code(), Some(125));
+}
+
+#[test]
+fn jobs_wait_for_a_slot_and_one_that_waits_can_be_stopped() {
+    if runtime().is_none() {
+        return;
     }
-    assert_eq!(child.wait().unwrap().code(), Some(130));
-    let mut rest = String::new();
-    std::io::Read::read_to_string(&mut output, &mut rest).unwrap();
-    assert_eq!(rest.trim(), format!("{marker} ending"));
+    let machine = Machine::new(1);
+    let dir = project(&[]);
+    let started = |command: &[&str]| {
+        let args = [&["--image", IMAGE, "--"], command].concat();
+        let before = machine.list().len();
+        let job =
+            machine.run(dir.path(), &args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        until("it is taken", || machine.list().len() > before);
+        job
+    };
+    let first = started(&["sh", "-c", LASTS]);
+    until("the first runs", || machine.list().iter().any(|(_, state)| state == "running"));
+    let waits = started(&["echo", "never"]);
+    let last = started(&["echo", "last"]);
+    let jobs = machine.list();
+    let states: Vec<&str> = jobs.iter().map(|(_, state)| state.as_str()).collect();
+    assert_eq!(states.iter().filter(|state| **state == "waiting").count(), 2, "{jobs:?}");
 
-    let left =
-        Command::new(runtime).args(["ps", "-a", "--no-trunc", "--format", "{{.Command}}"]).output().unwrap();
-    assert!(!text(&left.stdout).contains(&marker), "{left:?}");
+    let id_of = |said: &Output| text(&said.stderr).split_whitespace().nth(2).unwrap().to_owned();
+    // Both waiting jobs are of this project, so which one is which is said by what their callers print.
+    let waiting: Vec<String> =
+        jobs.iter().filter(|(_, state)| state == "waiting").map(|(id, _)| id.clone()).collect();
+    let journal =
+        |id: &str| text(&fs::read(machine.home.path().join("state/jobs").join(id).join("journal")).unwrap());
+    let next = waiting.iter().find(|id| journal(id).contains("\"ahead\":0")).unwrap();
+    assert!(machine.told(&["stop", next]).status.success());
+    let stopped = waits.wait_with_output().unwrap();
+    assert_eq!((stopped.status.code(), text(&stopped.stdout)), (Some(130), String::new()));
+    assert_eq!(&id_of(&stopped), next);
+
+    let running = &machine.list().into_iter().find(|(_, state)| state == "running").unwrap().0;
+    assert!(machine.told(&["stop", running]).status.success());
+    assert_eq!(first.wait_with_output().unwrap().status.code(), Some(130));
+    let done = last.wait_with_output().unwrap();
+    assert_eq!((done.status.code(), text(&done.stdout)), (Some(0), "last".into()));
+    assert!(text(&done.stderr).contains("1 job goes before it") && text(&done.stderr).contains("it is next"));
+}
+
+#[test]
+fn a_service_that_is_killed_leaves_nothing_that_the_next_does_not_clean_up() {
+    if runtime().is_none() {
+        return;
+    }
+    let machine = Machine::new(8);
+    let dir = project(&[("offload.toml", "[files]\ninclude = [\".secret\"]"), (".secret", "very secret")]);
+    let args = ["--image", IMAGE, "--env", "TOKEN=hidden value", "--", "sh", "-c", LASTS];
+    let caller = machine.run(dir.path(), &args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    until("it runs", || machine.list().iter().any(|(_, state)| state == "running"));
+    let id = machine.list().remove(0).0;
+    machine.kill_service("-KILL");
+    let done = caller.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(125));
+    assert!(text(&done.stderr).contains(&format!("offload logs {id}")), "{done:?}");
+    assert_ne!(containers(&id), "");
+
+    assert_eq!(machine.list(), [(id.clone(), "lost".to_owned())]);
+    assert_eq!(containers(&id), "");
+    for secret in ["very secret", "hidden value"] {
+        let found = Command::new("grep").args(["-r", secret]).arg(machine.home.path()).output().unwrap();
+        assert_eq!(text(&found.stdout), "", "{secret}");
+    }
+}
+
+#[test]
+fn a_service_that_ends_stops_its_jobs() {
+    if runtime().is_none() {
+        return;
+    }
+    let machine = Machine::new(8);
+    let dir = project(&[]);
+    let args = ["--image", IMAGE, "--", "sh", "-c", LASTS];
+    let caller = machine.run(dir.path(), &args).stdout(Stdio::null()).spawn().unwrap();
+    until("it runs", || machine.list().iter().any(|(_, state)| state == "running"));
+    let id = machine.list().remove(0).0;
+    machine.kill_service("-TERM");
+    assert_ne!(caller.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(containers(&id), "");
+}
+
+#[test]
+fn a_job_ends_whenever_it_is_told_to() {
+    if runtime().is_none() {
+        return;
+    }
+    let machine = Machine::new(4);
+    let dir = project(&[]);
+    // The environment first, so that the times below are those of the job itself.
+    assert!(machine.ran(dir.path(), &["--image", IMAGE, "--", "true"]).status.success());
+    let started = || {
+        let args = ["--image", IMAGE, "--", "sh", "-c", LASTS];
+        machine.run(dir.path(), &args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    };
+    let is = |state: &str| machine.list().iter().any(|(_, other)| other == state);
+    let ends = |mut job: Child, when: &str| {
+        assert!(Command::new("kill").args(["-INT", &job.id().to_string()]).status().unwrap().success());
+        until(&format!("it has ended, told so {when}"), || job.try_wait().unwrap().is_some());
+        assert_eq!(job.wait().unwrap().code(), Some(130), "{when}");
+        until(&format!("its job has too, {when}"), || {
+            !["waiting", "preparing", "running"].into_iter().any(is)
+        });
+    };
+    for part in 0..12 {
+        let job = started();
+        thread::sleep(Duration::from_millis(5 + 25 * part));
+        ends(job, &format!("in part {part}"));
+    }
+    for (id, _) in machine.list() {
+        assert_eq!(containers(&id), "");
+    }
+}
+
+/// `running` is said just before the container starts. A runtime that is slow to start one makes that moment
+/// last, and to stop a container that has not started does nothing.
+#[test]
+fn a_job_that_is_told_to_end_as_it_starts_does_end() {
+    let Some(runtime) = runtime() else { return };
+    let machine = Machine::new(1);
+    let dir = project(&[]);
+    let slow = machine.home.path().join("slow");
+    fs::write(&slow, format!("#!/bin/sh\n[ \"$1\" = start ] && sleep 1\nexec {runtime} \"$@\"\n")).unwrap();
+    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut job = machine
+        .run(dir.path(), &["--image", IMAGE, "--", "sh", "-c", LASTS])
+        .env("OFFLOAD_RUNTIME", &slow)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("it runs", || machine.list().iter().any(|(_, state)| state == "running"));
+    let id = machine.list().remove(0).0;
+    assert!(machine.told(&["stop", &id]).status.success());
+    until("it has ended", || job.try_wait().unwrap().is_some());
+    assert_eq!(job.wait().unwrap().code(), Some(130));
+    assert_eq!(containers(&id), "");
+}
+
+/// Podman that is told to end leaves the step running and its container behind.
+#[test]
+fn a_build_that_is_stopped_leaves_nothing() {
+    let Some(runtime) = runtime() else { return };
+    let machine = Machine::new(1);
+    let own = format!("offload-test-{}", std::process::id());
+    let podman = |args: &[&str]| Command::new(runtime).args(args).output().unwrap();
+    // A base of its own, whose name is in that of the build's container.
+    let built = podman(&["tag", IMAGE, &own]);
+    assert!(built.status.success(), "{built:?}");
+    // A step of another user, that does not listen to being asked. Its time is what it is known by.
+    let time = format!("7{}", std::process::id());
+    let dockerfile = format!("FROM localhost/{own}\nUSER 1000\nRUN trap '' TERM INT; sleep {time}; true\n");
+    let dir = project(&[("offload.Dockerfile", &dockerfile)]);
+    let step_runs = || {
+        let found = Command::new("pgrep").args(["-f", &format!("^sleep {time}$")]).output().unwrap();
+        found.status.success()
+    };
+    let mut job = machine.run(dir.path(), &["--", "true"]).spawn().unwrap();
+    until("the step runs", step_runs);
+    assert!(Command::new("kill").args(["-INT", &job.id().to_string()]).status().unwrap().success());
+    until("it has ended", || job.try_wait().unwrap().is_some());
+    assert_eq!(job.wait().unwrap().code(), Some(130));
+    assert!(!step_runs());
+    let left = podman(&["ps", "-a", "--external", "--filter", &format!("name={own}"), "-q"]);
+    podman(&["untag", &own]);
+    assert_eq!(text(&left.stdout), "");
 }

@@ -31,7 +31,10 @@ offload machines
 ```
 
 - The exit code is the command's own. When `offload` itself fails, it is 125.
-- Ctrl-C stops the job. A connection that drops does not.
+- Ctrl-C stops the job, and a second one does not wait for it to end by itself. A connection that drops does not
+  stop it.
+- `logs` shows a job from its start, and ends as `run` would have: with its results and its exit code.
+- A command that is not there gives exit code 1 with Podman, not a shell's 127.
 - `--out` paths are relative to the project. They are copied to `.offload/<job>/` in the project, a
   directory that ignores itself in git, and never over your source.
 - `--env NAME` passes a variable of yours to the job, and `--env NAME=value` one with a value of its own. No other variable is passed.
@@ -117,14 +120,21 @@ Files named under `include` can be secrets: they are not kept after the job.
 A machine that takes jobs has Podman or Docker, and a small service. Podman is tried first: it needs no root, so
 a user of it has no more than their own rights. `OFFLOAD_RUNTIME` names another program.
 
-```sh
-offload serve --install
-```
+A job starts the service when there is none, and a newer `offload` replaces an older service that has nothing to do.
+A service started this way can end together with the terminal it was started from. `offload serve --install` is for a
+machine that others use: it runs the service from login on.
+
+To stop a job while its environment is built, `offload` ends the step that runs, so that the build fails and cleans up
+by itself. Podman that is told to end would leave the step running. A build that is at no step for 10 seconds, or is
+stopped twice, is told to end after all, and can then leave a container that `podman ps --external` shows.
+
+When the service ends, its jobs end. After a crash, the next service removes the containers that were left, and says
+that those jobs are lost.
 
 Its config is its own, in `~/.config/offload/machine.toml`:
 
 ```toml
-slots  = 4
+slots  = 4                       # how many jobs at once; without it, a quarter of the processor's threads
 shared = true                    # false: only for jobs started on this machine
 allow  = ["you@example.com"]     # who else may use it, besides its owner
 ```
@@ -185,7 +195,9 @@ A job stays with the machine it was given to. When that machine is lost, the job
 
 ## How long things are kept
 
-Results of a finished job: a day. Caches (files, environments): up to a size, the longest unused out first.
+What a job said, and its results: a day after it ended. Its files: until it ends. Files that can be sent again are
+kept up to 2 GB and environments up to 30 GB, the longest unused out first. Only environments that `offload` built
+are ever removed.
 
 ## Language
 
@@ -202,8 +214,8 @@ Linux machine: 32 ms to start and about 39 MB for an idle service, which is good
 
 ## Built so far
 
-`offload run` on this machine, without the service: nothing is counted for slots, and no other machine is found.
-`list`, `logs`, `stop`, `machines`, `serve` and `--on` are not there yet, and nothing old is cleaned up.
+On this machine: `run`, `list`, `logs`, `stop` and `serve`, with slots and a queue. No other machine is found
+yet: `machines`, `--on` and `serve --install` are not there, and of `machine.toml` only `slots` is read.
 
 Tried with the unit tests of a project of 1,600 files (3,436 tests), on one Linux machine of 16 threads with
 rootless Podman:
@@ -217,16 +229,17 @@ rootless Podman:
 | What `offload` adds to a job, environment built before | about 4 s; about 0.5 s for a small image |
 
 Of the 4 seconds, almost 3 are Podman finding that nothing is to be built: it opens each base image and looks at
-what the steps copy. Sending the files takes 0.7 s.
+what the steps copy. Sending the files takes 0.7 s. This was measured before there was a service.
+
+Through the service, a job in a small image takes 0.44 s, starting the service included. With 20,000 small files
+it takes 4 s, of which Podman takes 2.3 s to put them in the container. The service itself uses 6 MB.
 
 ## To verify
 
-Nothing here has been tried yet. Before building on it:
+Not tried yet:
 
 - A job on another machine, with its environment there already, is faster than running it here, also with several
   at once.
-- Putting the source in a container as it starts is fast enough for a project of tens of thousands of files (for
-  1,600 it is).
 - The service can tell who calls through Tailscale on Linux and on macOS.
 - The program built for macOS runs there.
-- A job survives the caller's connection dropping, and its output can be picked up from where it was.
+- A job goes on when the network drops, as it does now when its caller is killed.

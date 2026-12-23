@@ -15,6 +15,14 @@ pub struct Cli {
 pub enum Command {
     /// Run a command in a container, with this project's files. Its exit code is the command's own.
     Run(RunArgs),
+    /// The jobs of this machine: what waits, what runs, and what ended in the last day
+    List,
+    /// What a job said, from its start, and what it goes on to say. Ends as `run` would have, results included.
+    Logs { job: String },
+    /// Stop a job. A second time does not wait for it to end by itself.
+    Stop { job: String },
+    /// Be the service that runs the jobs. It is started by itself when a job needs it.
+    Serve,
 }
 
 #[derive(Args)]

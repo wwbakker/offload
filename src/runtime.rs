@@ -1,20 +1,27 @@
 //! What runs containers: `podman` or `docker`, through their command line, which is the same for both.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{Mutex, PoisonError},
+    thread,
 };
 
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, kill_process},
+};
 use serde::Deserialize;
 
 use crate::{
     dockerfile::DEFAULT_WORKDIR,
     failure::{Doing, Failure, Result},
-    interrupt::{Active, Interrupts},
+    stopping::{Active, Stopping},
+    wire::{CHUNK, Content, Entry, Kind},
 };
 
 /// Names the program to use, instead of the first that answers.
@@ -32,7 +39,7 @@ pub struct Runtime {
 /// An image that was built, and what it says of itself.
 #[derive(Debug)]
 pub struct Image {
-    id: String,
+    pub id: String,
     pub workdir: PathBuf,
     /// Who runs in it, and so owns the project's files there.
     owner: Owner,
@@ -58,7 +65,7 @@ pub struct Creating<'a> {
     pub name: &'a str,
     pub arch: Option<&'a str>,
     pub workdir: &'a Path,
-    pub env: &'a [String],
+    pub env: &'a [(String, String)],
     pub command: &'a [String],
 }
 
@@ -88,7 +95,8 @@ impl Runtime {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
-        command.args(args).stdin(Stdio::null());
+        // In a group of its own: a Ctrl-C is for the service, which stops its jobs itself.
+        command.args(args).stdin(Stdio::null()).process_group(0);
         command
     }
 
@@ -102,41 +110,59 @@ impl Runtime {
         }
     }
 
-    /// Build an environment. What the build says is shown while it runs when `verbose`, and else only when
-    /// it fails.
+    /// Build an environment. `show` is given what the build says; a failure says it too.
     pub fn build(
         &self,
         dockerfile: &Path,
         context: &Path,
         arch: Option<&str>,
-        verbose: bool,
-        interrupts: &Interrupts,
+        show: &(dyn Fn(&[u8]) + Sync),
+        stopping: &Stopping,
     ) -> Result<Image> {
         let id_dir = tempfile::tempdir().doing(|| "no temporary folder".into())?;
         let id_file = id_dir.path().join("image");
-        let output = || if verbose { Stdio::inherit() } else { Stdio::piped() };
-        let child = self
-            .command(&["build", "--label", LABEL])
+        let mut command = self.command(&["build", "--label", LABEL]);
+        command
             .args(platform(arch))
             .arg("--file")
             .arg(dockerfile)
             .arg("--iidfile")
             .arg(&id_file)
-            .arg(context)
-            .stdout(if verbose { io::stderr().into() } else { Stdio::piped() })
-            .stderr(output())
-            .spawn()
-            .doing(|| format!("{} could not be started", self.program))?;
-        let built = interrupts
-            .during(Active::Program(child.id()), || child.wait_with_output())
+            .arg(context);
+        let child = piped(&mut command).doing(|| format!("{} could not be started", self.program))?;
+        let said = Mutex::new(Vec::new());
+        let hear = |_, bytes: &[u8]| {
+            said.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+            show(bytes);
+        };
+        let built = stopping
+            .during(Active::Build(Build { runtime: self.clone(), process: child.id() }), || {
+                heard(child, &hear)
+            })
             .doing(|| "the build could not be followed".into())?;
-        interrupts.check()?;
-        if !built.status.success() {
-            let said = [built.stdout, built.stderr].concat();
-            return Err(Failure::Build((!verbose).then(|| String::from_utf8_lossy(&said).trim().to_owned())));
+        stopping.check()?;
+        if !built.success() {
+            let said = said.into_inner().unwrap_or_else(PoisonError::into_inner);
+            return Err(Failure::Build(String::from_utf8_lossy(&said).trim().to_owned()));
         }
         let id = fs::read_to_string(&id_file).doing(|| "the image has no id".into())?.trim().to_owned();
         self.describe(id)
+    }
+
+    /// How large an image is, or nothing when there is no such image any more.
+    pub fn size_of(&self, image: &str) -> Option<u64> {
+        let asked = &mut self.command(&["image", "inspect", "--format", "{{.Size}}", image]);
+        self.ask("reading the image", asked).ok()?.parse().ok()
+    }
+
+    /// Remove an image. One that a container still uses stays.
+    pub fn remove_image(&self, image: &str) -> Result<()> {
+        self.ask("removing an image", &mut self.command(&["rmi", image])).map(|_| ())
+    }
+
+    /// Remove the container of a job that was lost, if there is one.
+    pub fn remove_container(&self, name: &str) {
+        Container { runtime: self.clone(), name: name.to_owned() }.remove();
     }
 
     fn describe(&self, id: String) -> Result<Image> {
@@ -174,8 +200,13 @@ impl Runtime {
     pub fn create(&self, asked: &Creating) -> Result<Container> {
         let mut command = self.command(&["create", "--init", "--label", LABEL, "--name", asked.name]);
         command.args(platform(asked.arch)).arg("--workdir").arg(asked.workdir);
-        for variable in asked.env {
-            command.args(["--env", variable]);
+        for (name, value) in asked.env {
+            // By name only, where that can be: what is in a command line can be read by others here.
+            if is_of_the_runtime(name) {
+                command.arg("--env").arg(format!("{name}={value}"));
+            } else {
+                command.args(["--env", name]).env(name, value);
+            }
         }
         // The job is what was typed, whatever the image would start by itself.
         command.args(["--entrypoint", ""]).arg(&asked.image.id).args(asked.command);
@@ -185,8 +216,8 @@ impl Runtime {
 }
 
 impl Container {
-    /// Put the project's files in, over what the image has there.
-    pub fn put(&self, root: &Path, files: &BTreeSet<&PathBuf>, image: &Image) -> Result<()> {
+    /// Put files in, over what the image has there: each entry with the file that has its content.
+    pub fn put(&self, files: &[(&Entry, PathBuf)], image: &Image) -> Result<()> {
         let sending = || "the files could not be sent".to_owned();
         let mut child = self
             .runtime
@@ -196,7 +227,7 @@ impl Container {
             .stderr(Stdio::piped())
             .spawn()
             .doing(sending)?;
-        let written = child.stdin.take().map_or(Ok(()), |input| pack(root, files, image, input));
+        let written = child.stdin.take().map_or(Ok(()), |input| pack(files, image, input));
         let output = child.wait_with_output().doing(sending)?;
         // Why it stopped reading says more than that it did.
         if !output.status.success() {
@@ -205,58 +236,49 @@ impl Container {
         written.doing(sending)
     }
 
-    /// Run the command to its end, its output going where this program's does. Answers its exit code.
-    pub fn start(&self) -> Result<u8> {
-        let status = self
-            .runtime
-            .command(&["start", "--attach", &self.name])
-            // A Ctrl-C is for this program, which stops the container: this one goes on to say how it ended.
-            .process_group(0)
-            .status()
+    /// Run the command to its end. `hear` is given its output. Answers its exit code.
+    pub fn start(&self, hear: &(dyn Fn(Kind, &[u8]) + Sync)) -> Result<u8> {
+        let status = piped(&mut self.runtime.command(&["start", "--attach", &self.name]))
+            .and_then(|child| heard(child, hear))
             .doing(|| "the job could not be started".into())?;
         Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(u8::MAX))
     }
 
-    /// Copy a file or folder out, into the folder `into`. Answers whether it was there.
-    pub fn take(&self, path: &Path, into: &Path) -> Result<bool> {
+    /// Copy a file or folder out, as an archive that `hear` is given in parts. Answers whether it was there:
+    /// nothing is given when it was not.
+    pub fn take(&self, path: &Path, hear: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<bool> {
         let taking = || format!("{} could not be copied out", path.display());
         let mut child = self
             .runtime
             .command(&["cp", &format!("{}:{}", self.name, path.display()), "-"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .doing(taking)?;
-        let archive = tempfile::tempfile().and_then(|mut file| {
-            if let Some(mut output) = child.stdout.take() {
-                io::copy(&mut output, &mut file)?;
-            }
-            io::Seek::rewind(&mut file)?;
-            Ok(file)
+        let mut given = false;
+        let copied = child.stdout.take().map_or(Ok(()), |mut output| {
+            in_parts(&mut output, &mut |bytes| {
+                given = true;
+                hear(bytes)
+            })
         });
-        if !child.wait().doing(taking)?.success() {
-            return Ok(false);
+        let ended = child.wait_with_output().doing(taking)?;
+        copied.doing(taking)?;
+        match (ended.status.success(), given) {
+            (true, _) => Ok(given),
+            (false, false) => Ok(false),
+            (false, true) => Err(Failure::Runtime { doing: "copying a result out", said: said(&ended) }),
         }
-        fs::create_dir_all(into).doing(taking)?;
-        tar::Archive::new(archive.doing(taking)?).unpack(into).doing(taking)?;
-        Ok(true)
     }
 
-    /// Ask it to end, without waiting for that.
+    /// Ask it to end, and wait until it has. One that has not started yet is left as it is.
     pub fn stop(&self) {
-        self.tell(&["stop", "--time", STOP_SECONDS, &self.name]);
+        // What goes wrong is that it is not there, or not yet.
+        let _ = self.runtime.command(&["stop", "--time", STOP_SECONDS, &self.name]).output();
     }
 
     pub fn kill(&self) {
-        self.tell(&["kill", &self.name]);
-    }
-
-    fn tell(&self, args: &[&str]) {
-        let told =
-            self.runtime.command(args).process_group(0).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        if let Err(error) = told {
-            eprintln!("offload: the job could not be stopped: {error}");
-        }
+        let _ = self.runtime.command(&["kill", &self.name]).output();
     }
 
     pub fn remove(&self) {
@@ -267,47 +289,144 @@ impl Container {
     }
 }
 
+/// A build that is going on.
+#[derive(Clone)]
+pub struct Build {
+    runtime: Runtime,
+    process: u32,
+}
+
+impl Build {
+    /// End the build. Podman that is told to end leaves the step it is at running, and a container behind. When
+    /// the step ends instead, the build fails and cleans up. So a build that is at no step is only told to end
+    /// `at_once`, or where steps are not processes of this machine: there the runtime sees to them.
+    pub fn stop(&self, at_once: bool) {
+        let steps = steps_of(self.process);
+        for step in steps.iter().flatten() {
+            // Another user's, when the Dockerfile has one: Podman may end it then.
+            if !signal(*step, Signal::KILL) {
+                let _ = self.runtime.command(&["unshare", "kill", "-KILL", &step.to_string()]).output();
+            }
+        }
+        if steps.is_none_or(|steps| steps.is_empty() && at_once) {
+            signal(self.process, Signal::TERM);
+        }
+    }
+}
+
+/// Answers whether it could be done, or need not be any more.
+fn signal(process: u32, signal: Signal) -> bool {
+    let pid = i32::try_from(process).ok().and_then(Pid::from_raw);
+    pid.is_none_or(|pid| kill_process(pid, signal) != Err(Errno::PERM))
+}
+
+/// The steps that a build runs now: what is under it and is the first process of a container. Nothing where
+/// processes cannot be looked at this way, or the build runs its steps elsewhere.
+fn steps_of(build: u32) -> Option<Vec<u32>> {
+    let mut parents = BTreeMap::new();
+    let mut firsts = Vec::new();
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(process) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        // One that has just ended is not under anything.
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else { continue };
+        let (parent, is_first) = place_of(&status)?;
+        parents.insert(process, parent);
+        if is_first {
+            firsts.push(process);
+        }
+    }
+    let is_podman =
+        fs::read_to_string(format!("/proc/{build}/comm")).is_ok_and(|name| name.trim() == "podman");
+    let is_under = |process: &u32| {
+        std::iter::successors(Some(*process), |at| parents.get(at).copied()).any(|above| above == build)
+    };
+    is_podman.then(|| firsts.into_iter().filter(is_under).collect())
+}
+
+/// A process's parent, and whether it is the first of a container, from its `status` in `/proc`.
+fn place_of(status: &str) -> Option<(u32, bool)> {
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    let numbers: Vec<&str> = field("NSpid:")?.split_whitespace().collect();
+    Some((field("PPid:")?.trim().parse().ok()?, numbers.len() > 1 && numbers.last() == Some(&"1")))
+}
+
+/// Variables that the runtime itself would act on.
+fn is_of_the_runtime(name: &str) -> bool {
+    let prefixes = ["XDG_", "CONTAINER", "DOCKER", "PODMAN", "BUILD", "REGISTRY", "STORAGE_", "LD_", "DYLD_"];
+    ["PATH", "HOME", "TMPDIR", "USER"].contains(&name)
+        || name.to_ascii_uppercase().ends_with("_PROXY")
+        || prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn piped(command: &mut Command) -> io::Result<Child> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+}
+
+/// Give all a program prints to `hear`, as it comes, and wait for its end.
+fn heard(mut child: Child, hear: &(dyn Fn(Kind, &[u8]) + Sync)) -> io::Result<ExitStatus> {
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let listen = |kind, output: Option<&mut dyn Read>| {
+        output.map_or(Ok(()), |output| {
+            in_parts(output, &mut |bytes| {
+                hear(kind, bytes);
+                Ok(())
+            })
+        })
+    };
+    thread::scope(|scope| {
+        let errors = scope.spawn(move || {
+            let mut stderr = stderr;
+            listen(Kind::Stderr, stderr.as_mut().map(|output| output as &mut dyn Read))
+        });
+        let mut stdout = stdout;
+        let output = listen(Kind::Stdout, stdout.as_mut().map(|output| output as &mut dyn Read));
+        output.and(errors.join().unwrap_or(Ok(())))
+    })?;
+    child.wait()
+}
+
+fn in_parts(input: &mut dyn Read, give: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => give(&buffer[..read])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Write the files as an archive with the image's own place for the project in every name.
-fn pack(root: &Path, files: &BTreeSet<&PathBuf>, image: &Image, output: impl Write) -> io::Result<()> {
+fn pack(files: &[(&Entry, PathBuf)], image: &Image, output: impl Write) -> io::Result<()> {
     let base = image.workdir.strip_prefix("/").unwrap_or(&image.workdir);
     let mut archive = tar::Builder::new(io::BufWriter::with_capacity(1 << 20, output));
     let folders: BTreeSet<&Path> =
-        files.iter().flat_map(|file| file.ancestors().skip(1)).chain([Path::new("")]).collect();
+        files.iter().flat_map(|(entry, _)| entry.path.ancestors().skip(1)).chain([Path::new("")]).collect();
     for folder in folders {
         let mut header = header_for(tar::EntryType::Directory, 0o755, 0, image.owner);
         // The trailing slash is what makes it a folder to every reader.
         archive.append_data(&mut header, base.join(folder).join(""), io::empty())?;
     }
-    for file in files {
-        append(&mut archive, &root.join(file), &base.join(file), image.owner)?;
+    for (entry, from) in files {
+        let name = base.join(&entry.path);
+        match &entry.content {
+            Content::Link { target } => {
+                let mut header = header_for(tar::EntryType::Symlink, 0o777, entry.modified, image.owner);
+                archive.append_link(&mut header, name, target)?;
+            }
+            Content::File { .. } => {
+                let file = fs::File::open(from)?;
+                let mode = entry.mode & 0o777;
+                let mut header = header_for(tar::EntryType::Regular, mode, entry.modified, image.owner);
+                header.set_size(file.metadata()?.len());
+                archive.append_data(&mut header, name, file)?;
+            }
+        }
     }
     archive.into_inner()?.flush()
-}
-
-/// Read whole before it is written, so that a file that grows meanwhile does not break the archive. One that is
-/// gone by now is left out, as if it was gone before.
-fn append(archive: &mut tar::Builder<impl Write>, from: &Path, name: &Path, owner: Owner) -> io::Result<()> {
-    let absent = |error: io::Error| if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(error) };
-    let found = match from.symlink_metadata() {
-        Ok(found) => found,
-        Err(error) => return absent(error),
-    };
-    let modified = u64::try_from(found.mtime()).unwrap_or(0);
-    if found.is_symlink() {
-        let mut header = header_for(tar::EntryType::Symlink, 0o777, modified, owner);
-        return archive.append_link(&mut header, name, fs::read_link(from)?);
-    }
-    // A socket or a pipe is nobody's source.
-    if !found.is_file() {
-        return Ok(());
-    }
-    let mut content = Vec::new();
-    if let Err(error) = fs::File::open(from).and_then(|mut file| file.read_to_end(&mut content)) {
-        return absent(error);
-    }
-    let mut header = header_for(tar::EntryType::Regular, found.mode() & 0o777, modified, owner);
-    header.set_size(content.len() as u64);
-    archive.append_data(&mut header, name, content.as_slice())
 }
 
 fn header_for(kind: tar::EntryType, mode: u32, modified: u64, owner: Owner) -> tar::Header {
@@ -319,4 +438,19 @@ fn header_for(kind: tar::EntryType, mode: u32, modified: u64, owner: Owner) -> t
     header.set_gid(owner.gid);
     header.set_size(0);
     header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_is_known_by_being_first_in_a_container() {
+        let status =
+            |numbers: &str| format!("Name:\tsh\nPid:\t70\nPPid:\t60\nNSpid:\t{numbers}\nThreads:\t1\n");
+        assert_eq!(place_of(&status("70\t1")), Some((60, true)));
+        assert_eq!(place_of(&status("70\t12")), Some((60, false)));
+        assert_eq!(place_of(&status("1")), Some((60, false)), "the first of the machine itself");
+        assert_eq!(place_of("Name:\tsh\n"), None);
+    }
 }

@@ -23,9 +23,8 @@ pub enum Failure {
     #[error("neither podman nor docker can be used:\n{0}")]
     NoRuntime(String),
 
-    /// With what the build said, unless that was shown already.
-    #[error("the environment could not be built{}", .0.as_ref().map(|said| format!(":\n{said}")).unwrap_or_default())]
-    Build(Option<String>),
+    #[error("the environment could not be built:\n{0}")]
+    Build(String),
 
     #[error("{doing}: {said}")]
     Runtime { doing: &'static str, said: String },
@@ -37,7 +36,16 @@ pub enum Failure {
     SetupFileMissing(PathBuf),
 
     #[error("stopped")]
-    Interrupted,
+    Stopped,
+
+    #[error("the service could not be started:\n{0}")]
+    NoService(String),
+
+    #[error("a service of another version of offload is busy: wait for its jobs, or stop them")]
+    OtherService,
+
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Say what was being done when an operation of the system failed.

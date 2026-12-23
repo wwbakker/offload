@@ -7,10 +7,15 @@ of your machines has room.
 offload run -- npm test
 offload run --out coverage/ -- npm test
 offload run --image docker.io/library/node:24 -- node --version
+offload list
+offload logs <job>      # also after the terminal it ran in is gone
+offload stop <job>
 ```
 
 Say what your project runs in with an `offload.Dockerfile`, or an image and a setup command in `offload.toml`.
 [DESIGN.md](DESIGN.md) says how, which files a job gets, and what is built so far: running on this machine.
+
+At most a few jobs run at once, and the others wait. `slots = 4` in `~/.config/offload/machine.toml` says how many.
 
 ## Build
 
