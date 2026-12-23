@@ -34,7 +34,7 @@ offload machines
 - Ctrl-C stops the job. A connection that drops does not.
 - `--out` paths are relative to the project. They are copied to `.offload/<job>/` in the project, a
   directory that ignores itself in git, and never over your source.
-- `--env NAME` passes a variable of yours to the job. No other variable is passed.
+- `--env NAME` passes a variable of yours to the job, and `--env NAME=value` one with a value of its own. No other variable is passed.
 
 ## Project config
 
@@ -77,8 +77,9 @@ This is short for a Dockerfile that copies those files and runs that command. Th
 A job gets the files git tracks, and new files that are not ignored, uncommitted changes included. Left out are:
 
 - files git ignores: mostly dependencies, build output and secrets;
-- new files and folders whose name starts with a dot, which may be secrets nobody ignored yet;
-- `.git` itself.
+- new files and folders whose name starts with a dot, which may be secrets nobody ignored yet. A new file in a
+  hidden folder that git already tracks something in does go;
+- `.git` itself. Tests that ask git about the project need `include = [".git"]`.
 
 A hidden file that git tracks does go: it is often a tool's settings (`.prettierrc.json`, `.npmrc`), and
 without it a check answers differently than here.
@@ -91,6 +92,8 @@ away. Each job says what was left out (`not included: .env, dist/`), so a missin
 Docker decides, by its build cache: a step runs again when the files it copies, or a step before it, changed. So
 **copy only what a step needs**, before running it. A file that was forgotten is then missing, which usually fails
 at once, rather than leaving an old environment in use.
+
+Jobs that start together and need the same environment wait for one build of it, also from different checkouts.
 
 The build sees the files a job gets, except those under `include`: a secret must not end up in an image.
 
@@ -111,7 +114,8 @@ Files named under `include` can be secrets: they are not kept after the job.
 
 ## Machines
 
-A machine that takes jobs has Docker and a small service:
+A machine that takes jobs has Podman or Docker, and a small service. Podman is tried first: it needs no root, so
+a user of it has no more than their own rights. `OFFLOAD_RUNTIME` names another program.
 
 ```sh
 offload serve --install
@@ -196,13 +200,33 @@ Rust, as a first choice to learn from: strict types, one small file to install, 
 TypeScript with Effect, built with Bun, is what to go back to if Rust slows the work down. It was measured on one
 Linux machine: 32 ms to start and about 39 MB for an idle service, which is good enough for jobs that take seconds.
 
+## Built so far
+
+`offload run` on this machine, without the service: nothing is counted for slots, and no other machine is found.
+`list`, `logs`, `stop`, `machines`, `serve` and `--on` are not there yet, and nothing old is cleaned up.
+
+Tried with the unit tests of a project of 1,600 files (3,436 tests), on one Linux machine of 16 threads with
+rootless Podman:
+
+| | Time |
+| --- | --- |
+| The whole suite, directly | 135 s |
+| The same in three jobs at once | 92 s, the slowest job |
+| One third, directly and alone | 28.6 s |
+| The same through `offload` | 23.6 s, with 4 tests skipped there |
+| What `offload` adds to a job, environment built before | about 4 s; about 0.5 s for a small image |
+
+Of the 4 seconds, almost 3 are Podman finding that nothing is to be built: it opens each base image and looks at
+what the steps copy. Sending the files takes 0.7 s.
+
 ## To verify
 
 Nothing here has been tried yet. Before building on it:
 
 - A job on another machine, with its environment there already, is faster than running it here, also with several
   at once.
-- Putting the source in a container as it starts is fast enough for a project of tens of thousands of files.
+- Putting the source in a container as it starts is fast enough for a project of tens of thousands of files (for
+  1,600 it is).
 - The service can tell who calls through Tailscale on Linux and on macOS.
 - The program built for macOS runs there.
 - A job survives the caller's connection dropping, and its output can be picked up from where it was.
