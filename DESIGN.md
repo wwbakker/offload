@@ -38,52 +38,73 @@ offload machines
 
 ## Project config
 
-`offload.toml`, in the project's root. Everything is optional, but a job needs an image from here or from
-`--image`. Options on the command line go before the file.
+A project says what its jobs run in, in one of two ways. Everything else is optional, and options on the
+command line go before the file.
+
+**A Dockerfile**, for anything a project needs:
+
+```dockerfile
+# offload.Dockerfile
+FROM node:24
+RUN apt-get update && apt-get install -y chromium
+WORKDIR /work
+COPY package.json package-lock.json ./
+RUN npm ci
+```
+
+A file of this name in the project's root is found by itself, so a project needs nothing else. The project's own
+`Dockerfile` is not used unless it is named: it is mostly for shipping the project, not for testing it.
+
+**An image and a setup command**, for the simple case, in `offload.toml`:
 
 ```toml
-image = "node:24"            # or: containerfile = "Dockerfile"
+image = "node:24"            # or: dockerfile = "docker/test.Dockerfile"
 arch  = "amd64"              # only when the project needs one
 
-[files]
-include = [".env.test"]      # on top of what git sees
-exclude = ["docs/"]
-
-[setup]
+[setup]                      # with image only
 run   = "npm ci"
 files = ["package.json", "package-lock.json"]
+
+[files]
+include = [".env.test"]
+exclude = ["docs/"]
 ```
+
+This is short for a Dockerfile that copies those files and runs that command. There is one way of working under it.
 
 ### Files
 
-A job gets what git sees: tracked files, and untracked files that are not ignored, uncommitted changes
-included. Outside a git repository it gets every file.
+A job gets the files git tracks, and new files that are not ignored, uncommitted changes included. Left out are:
 
-Ignored files are left out, as they are mostly dependencies, build output and secrets. A project lists the
-ones its jobs need under `include`. Each job says what was left out (`not included: .env, dist/`), so a
-missing file is easy to explain.
+- files git ignores: mostly dependencies, build output and secrets;
+- new files and folders whose name starts with a dot, which may be secrets nobody ignored yet;
+- `.git` itself.
 
-### Setup
+A hidden file that git tracks does go: it is often a tool's settings (`.prettierrc.json`, `.npmrc`), and
+without it a check answers differently than here.
 
-Setup gets the environment ready, and its result is reused by later jobs on that machine.
+Outside a git repository a job gets every file that is not hidden. `include` adds files and `exclude` takes them
+away. Each job says what was left out (`not included: .env, dist/`), so a missing file is easy to explain.
 
-**It sees only the files it lists**, and runs again when one of them, the command or the image changes. A
-file that was forgotten is then missing, which usually fails at once, rather than leaving an old environment
-in use. A `containerfile` sees the same files.
+### When the environment is built again
+
+Docker decides, by its build cache: a step runs again when the files it copies, or a step before it, changed. So
+**copy only what a step needs**, before running it. A file that was forgotten is then missing, which usually fails
+at once, rather than leaving an old environment in use.
+
+The build sees the files a job gets, except those under `include`: a secret must not end up in an image.
 
 ## Layers
 
 ```
 the job's writes    private, thrown away
 source              put in when the job starts
-setup               built once, shared by jobs
-image
+environment         the Dockerfile's image: built once, shared by jobs
 ```
 
-The image and setup are one Docker image, made from a generated Dockerfile, so Docker's own build cache
-decides what is built again. The source is put in the container as it starts, over what setup left. It is
-not part of an image, so images do not pile up with every edit. The project is at `/work` in every container,
-so that jobs from different directories can share one setup.
+The source is put in the container as it starts, in the image's `WORKDIR` (`/work` when it has none), over what
+the build left there. It is not part of an image, so images do not pile up with every edit, and jobs from
+different directories share one environment.
 
 Sending: the caller lists its files with their hashes, and the machine asks for those it does not have.
 Files named under `include` can be secrets: they are not kept after the job.
@@ -109,7 +130,8 @@ allow  = ["you@example.com"]     # who else may use it, besides its owner
 `offload` reads the machines that are online from Tailscale, and asks each one on a fixed port what it offers.
 One that does not answer takes no jobs. There is no list of machines to keep.
 
-Tailscale is optional: without it, there is this machine.
+Tailscale is optional: without it, there is this machine. A job here goes through the same service, in the same
+container, and counts for the same slots, so a caller need not know where a job runs.
 
 ### Who may use them
 
@@ -123,8 +145,8 @@ privileged and nothing of the machine is mounted in it.
 ### Choosing one
 
 1. Keep the machines that fit: online, letting this caller in, and of the architecture that was asked for.
-2. Of those with a free slot, take the least busy, by free slots and load. Prefer one that has the setup
-   built already.
+2. Of those with a free slot, take the least busy, by free slots and load. Prefer one that has the
+   environment built already.
 3. When none has a free slot, join the shortest queue. A machine starts its queue oldest first.
 
 A job stays with the machine it was given to. When that machine is lost, the job has failed, and says so.
@@ -157,22 +179,30 @@ A job stays with the machine it was given to. When that machine is lost, the job
 | Live file sync | A job needs one moment, not every edit. |
 | SSH in place of a service | Callers would get a shell and all of Docker, and a machine could not keep to its own slots. |
 
-## Open questions
+## How long things are kept
 
-Each with what is recommended.
+Results of a finished job: a day. Caches (files, environments): up to a size, the longest unused out first.
 
-1. **Does a local job need the service too?** Yes: one way of running, and local jobs then count for the slots.
-2. **Does a job get `.git`?** Not by default. Some tools read it, so a project can ask for it.
-3. **Which language?** Go: one file to install on Linux and macOS, and Docker and Tailscale both have Go
-   clients.
-4. **How long are finished jobs and caches kept?** Results for a day. Caches up to a size, oldest out first.
+## Language
+
+Rust, as a first choice to learn from: strict types, one small file to install, and a quick start.
+
+- Docker and Tailscale are used through their own command lines, which are the same on Linux and macOS.
+- Data and rules are kept apart from what does something: which files go, which machine is chosen and what
+  the Dockerfile says are pure functions, tested without Docker or a network.
+- States and failures are types (`enum`, `Result`), so the compiler says which one was not handled.
+- A program for macOS is built on macOS: building it on Linux takes Apple's own files.
+
+TypeScript with Effect, built with Bun, is what to go back to if Rust slows the work down. It was measured on one
+Linux machine: 32 ms to start and about 39 MB for an idle service, which is good enough for jobs that take seconds.
 
 ## To verify
 
 Nothing here has been tried yet. Before building on it:
 
-- A job on another machine, with its setup there already, is faster than running it here, also with several
+- A job on another machine, with its environment there already, is faster than running it here, also with several
   at once.
 - Putting the source in a container as it starts is fast enough for a project of tens of thousands of files.
 - The service can tell who calls through Tailscale on Linux and on macOS.
+- The program built for macOS runs there.
 - A job survives the caller's connection dropping, and its output can be picked up from where it was.
