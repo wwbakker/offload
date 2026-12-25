@@ -23,8 +23,8 @@ enum Standing {
 fn standing(offer: &Offer) -> Standing {
     let per_thousand = offer.jobs * 1000 / offer.slots;
     if offer.jobs < offer.slots {
-        let is_overloaded = offer.load > 1.0;
-        Standing::Now { is_overloaded, must_build: !offer.has_environment, share_taken: per_thousand }
+        let must_build = !offer.has_environment;
+        Standing::Now { is_overloaded: offer.is_overloaded, must_build, share_taken: per_thousand }
     } else {
         Standing::Later { jobs_per_slot: per_thousand }
     }
@@ -35,7 +35,15 @@ mod tests {
     use super::*;
 
     fn offer(jobs: usize, slots: usize) -> Offer {
-        Offer { arch: "amd64".into(), slots, jobs, load: 0.1, has_environment: false, problem: None }
+        Offer {
+            arch: "amd64".into(),
+            slots,
+            jobs,
+            load: 0.1,
+            is_overloaded: false,
+            has_environment: false,
+            problem: None,
+        }
     }
 
     #[test]
@@ -51,7 +59,7 @@ mod tests {
         let has = |offer| Offer { has_environment: true, ..offer };
         assert_eq!(choose(&[offer(0, 4), has(offer(3, 4))], None), Some(1));
         assert_eq!(choose(&[offer(0, 4), has(offer(4, 4))], None), Some(0));
-        assert_eq!(choose(&[offer(0, 4), Offer { load: 1.5, ..has(offer(0, 4)) }], None), Some(0));
+        assert_eq!(choose(&[offer(0, 4), Offer { is_overloaded: true, ..has(offer(0, 4)) }], None), Some(0));
     }
 
     #[test]

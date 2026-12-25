@@ -1,10 +1,13 @@
 //! What this machine offers, and how busy it is.
 
-use std::{env, fs, process::Command, thread};
+use std::{env, fs, process::Command, thread, time::Duration};
 
 use serde::Deserialize;
 
 use crate::places::Places;
+
+/// How long work can still be seen in the load, which is an average over a minute.
+const LOAD_LASTS: Duration = Duration::from_secs(3 * 60);
 
 /// `machine.toml`.
 #[derive(Debug, Default, Deserialize)]
@@ -66,6 +69,12 @@ pub fn load() -> f32 {
     said.as_deref().and_then(first_number).map_or(0.0, |load| load / threads)
 }
 
+/// Whether other work keeps this machine busy. What jobs take is what the slots are for, and the load is still of
+/// them for a while after they ended.
+pub fn is_overloaded(load: f32, jobs: usize, since_the_last: Option<Duration>) -> bool {
+    load > 1.0 && jobs == 0 && since_the_last.is_none_or(|age| age > LOAD_LASTS)
+}
+
 fn first_number(text: &str) -> Option<f32> {
     text.split_whitespace().find_map(|word| word.replace(',', ".").parse().ok())
 }
@@ -79,6 +88,17 @@ mod tests {
         assert_eq!(first_number("0.52 0.58 0.59 1/389 12345"), Some(0.52));
         assert_eq!(first_number("{ 2,31 2,20 2,10 }"), Some(2.31));
         assert_eq!(first_number(""), None);
+    }
+
+    #[test]
+    fn the_load_of_jobs_does_not_count_as_other_work() {
+        let minutes = |minutes: u64| Some(Duration::from_secs(60 * minutes));
+        assert!(is_overloaded(1.5, 0, None) && is_overloaded(1.5, 0, minutes(10)));
+        assert!(
+            !is_overloaded(1.5, 2, None)
+                && !is_overloaded(1.5, 0, minutes(1))
+                && !is_overloaded(0.5, 0, None)
+        );
     }
 
     #[test]

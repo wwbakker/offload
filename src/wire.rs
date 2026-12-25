@@ -271,6 +271,9 @@ pub struct Offer {
     pub jobs: usize,
     /// How many programs want each of its threads.
     pub load: f32,
+    /// Other work than jobs keeps it busy.
+    #[serde(default)]
+    pub is_overloaded: bool,
     /// The job's environment was built there before.
     pub has_environment: bool,
     /// Why it can take no job at all.
@@ -281,7 +284,15 @@ impl Offer {
     /// Of a machine that takes no jobs, for this reason.
     pub fn none(problem: impl ToString) -> Self {
         let problem = Some(problem.to_string());
-        Self { arch: String::new(), slots: 0, jobs: 0, load: 0.0, has_environment: false, problem }
+        Self {
+            arch: String::new(),
+            slots: 0,
+            jobs: 0,
+            load: 0.0,
+            is_overloaded: false,
+            has_environment: false,
+            problem,
+        }
     }
 }
 

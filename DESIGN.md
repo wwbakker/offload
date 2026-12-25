@@ -172,13 +172,15 @@ the machine is mounted in it.
 
 1. Keep the machines that fit: they answer, can run containers, have slots, and are of the architecture that the
    project asks for, if it does. **Without `arch`, a job can run on another one than the last time.**
-2. Of those with a free slot, prefer in this order: one that is not overloaded by other work, one that had the
+2. Of those with a free slot, prefer in this order: one that is not overloaded by other work than
+   jobs, one that had the
    environment before, the least busy, and this one.
 3. When none has a free slot, join the shortest queue. A machine starts its queue oldest first.
 4. When none fits, it is run here, which says what is wrong or can do it after all: Podman can run another
    architecture, slowly.
 
-Two jobs that are given at the very same moment can choose the same slot. One of them then waits.
+Jobs that are started together on one machine choose one after another, so that each counts the ones before it. Two
+that are started on different machines at the very same moment can choose the same slot. One of them then waits.
 
 A job stays with the machine it was given to. When that machine is lost, the job has failed, and says so.
 
@@ -233,22 +235,26 @@ Linux machine: 32 ms to start and about 39 MB for an idle service, which is good
 
 ## Built so far
 
-All of the above, for Linux and macOS. Machines finding each other was tried with two services on one Linux machine and
-a Tailscale that was pretended, and asking what machines offer on a real network.
+All of the above, for Linux and macOS, and tried between a Linux machine of 16 threads and a Mac of 8 (arm64) in one home
+network, both with Podman. The Mac takes 0.8 s for the smallest job.
 
-Tried with the unit tests of a project of 1,600 files (3,436 tests), on one Linux machine of 16 threads with
-rootless Podman:
+Tried with the unit tests of a project of 1,500 files (3,207 tests), which use all threads by themselves:
 
 | | Time |
 | --- | --- |
-| The whole suite, directly | 135 s |
-| The same in three jobs at once | 92 s, the slowest job |
-| One third, directly and alone | 28.6 s |
-| The same through `offload` | 23.6 s, with 4 tests skipped there |
-| What `offload` adds to a job, environment built before | about 4 s; about 0.5 s for a small image |
+| Once, directly | 43 s |
+| Once, in 4 or 7 parts over both machines | 43 s |
+| Once, in 4 parts on the Linux machine | 76 s |
+| Once, in 3 parts on the Mac | 43 s |
+| Twice at the same time, directly | 85 s |
+| Twice at the same time, with `offload` | 61 s: 38 to 45 s here, 61 s on the Mac |
 
-Of the 4 seconds, almost 3 are Podman finding that nothing is to be built: it opens each base image and looks at
-what the steps copy. Sending the files takes 0.7 s. This was measured before there was a service.
+So **it helps when there is more work than one machine keeps up with**, and not for one run that fills a machine and is
+done in a minute. Parts on one machine only get in each other's way. Each is one or two measurements.
+
+What `offload` adds to a job there is 4 s on the Linux machine and 5.5 s on the Mac, when its environment was built
+before. Almost 3 of them are Podman finding that nothing is to be built: it opens each base image and looks at what the
+steps copy.
 
 Through the service, a job in a small image takes 0.44 s, starting the service included. With 20,000 small files
 it takes 4 s, of which Podman takes 2.3 s to put them in the container. The service itself uses 6 MB.
@@ -257,10 +263,4 @@ it takes 4 s, of which Podman takes 2.3 s to put them in the container. The serv
 
 Not tried yet:
 
-- A job on another machine, with its environment there already, is faster than running it here, also with several
-  at once.
-- A job between two real machines, and what sending its files takes.
-- The service can tell who calls through Tailscale on macOS.
-- Installing the service on macOS. On Linux it is.
-- Stopping a build on macOS. It is tried on Linux with Podman as a service, which is how macOS has it.
 - A job goes on when the network drops, as it does now when its caller is killed.

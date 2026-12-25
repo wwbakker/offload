@@ -6,13 +6,14 @@ use std::{
     fs::{self, File, TryLockError},
     hash::{BuildHasher, RandomState},
     io::{self, BufReader, BufWriter, Read, Write},
+    mem,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     process,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -84,6 +85,8 @@ struct State {
     told: HashMap<String, usize>,
     /// How many jobs are being sent, and are not in the queue yet.
     arriving: usize,
+    /// When a job last ended.
+    last_end: Option<Instant>,
     /// The service is ending: it takes nothing more.
     closing: bool,
 }
@@ -134,6 +137,7 @@ pub fn serve(places: Places) -> Result<()> {
         specs: HashMap::new(),
         told: HashMap::new(),
         arriving: 0,
+        last_end: None,
         closing: false,
     };
     let service = Arc::new(Service { store, build: build_id(), state: Mutex::new(state), places });
@@ -307,15 +311,17 @@ impl Service {
     }
 
     fn offer(&self, environment: &str) -> Offer {
-        let jobs = {
+        let (jobs, last_end) = {
             let state = self.state();
-            state.queue.len() + state.arriving
+            (state.queue.len() + state.arriving, state.last_end)
         };
+        let load = machine::load();
         Offer {
             arch: machine::arch().into(),
             slots: self.slots(),
             jobs,
-            load: machine::load(),
+            load,
+            is_overloaded: machine::is_overloaded(load, jobs, last_end.map(|at| at.elapsed())),
             has_environment: turn::was_built(&self.places.turns(), environment),
             problem: Runtime::find().err().map(|failure| failure.to_string()),
         }
@@ -345,10 +351,9 @@ impl Service {
                 let known = wire::send(output, &Submitting::Accepted { id: job.summary.id.clone() })
                     .and_then(|()| wire::receive(input));
                 match known {
-                    Ok(Known) => self.enter_queue(&job, spec),
+                    Ok(Known) => self.enter_queue(&job, spec, arriving),
                     Err(_) => self.end_unstarted(&job, Outcome::Stopped),
                 }
-                drop(arriving);
                 job.journal.follow(output)
             }
             Err(problem) => wire::send(output, &Submitting::Refused(problem)),
@@ -422,9 +427,12 @@ impl Service {
         Ok(job)
     }
 
-    fn enter_queue(self: &Arc<Self>, job: &Job, spec: Spec) {
+    fn enter_queue(self: &Arc<Self>, job: &Job, spec: Spec, arriving: Arriving) {
         let taken = {
             let mut state = self.state();
+            // Counted once all the time: from here on it is one of the queue.
+            state.arriving -= 1;
+            mem::forget(arriving);
             if !state.closing {
                 state.specs.insert(job.summary.id.clone(), spec);
                 state.queue.add(job.summary.id.clone());
@@ -514,7 +522,11 @@ impl Service {
             .unwrap_or_else(|_| Outcome::Failed { said: "offload itself failed: its log says where".into() });
         folders.remove_files();
         job.end(outcome);
-        self.state().queue.end(&job.summary.id);
+        {
+            let mut state = self.state();
+            state.queue.end(&job.summary.id);
+            state.last_end = Some(Instant::now());
+        }
         self.advance();
         self.clean();
     }

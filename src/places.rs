@@ -48,6 +48,11 @@ impl Places {
         self.state.join("installed")
     }
 
+    /// Where jobs wait to choose a machine.
+    pub fn choosing(&self) -> PathBuf {
+        self.state.join("choosing.lock")
+    }
+
     pub fn jobs(&self) -> PathBuf {
         self.state.join("jobs")
     }

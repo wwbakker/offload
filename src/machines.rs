@@ -1,6 +1,11 @@
 //! The machines there are: this one, and those that Tailscale knows.
 
-use std::{net::SocketAddr, thread};
+use std::{
+    fs::{self, File, TryLockError},
+    net::SocketAddr,
+    thread,
+    time::{Duration, Instant},
+};
 
 use crate::{
     choose::choose,
@@ -17,6 +22,8 @@ use crate::{
 
 /// Also a name for this machine, whatever it is called.
 const HERE: &str = "here";
+const CHOOSING_WAIT: Duration = Duration::from_secs(10);
+const LOOK_EVERY: Duration = Duration::from_millis(10);
 
 impl Machine {
     fn of(peer: &Peer) -> Self {
@@ -69,22 +76,45 @@ fn offer_of(places: &Places, machine: &Machine, environment: &str) -> Result<Off
     client::ask(places, machine, &Request::Offer { environment: environment.to_owned() })
 }
 
+/// Held by a job while it chooses, and until the machine it chose counts it. Those that start together would
+/// otherwise all see the same free slot.
+pub struct Choosing {
+    _lock: Option<File>,
+}
+
+impl Choosing {
+    fn wait(places: &Places) -> Self {
+        let lock = fs::create_dir_all(&places.state).and_then(|()| File::create(places.choosing()));
+        let since = Instant::now();
+        let is_held = |lock: &File| loop {
+            match lock.try_lock() {
+                Ok(()) => return true,
+                // It is only to choose better: a job does not wait for it for long.
+                Err(TryLockError::WouldBlock) if since.elapsed() < CHOOSING_WAIT => thread::sleep(LOOK_EVERY),
+                Err(_) => return false,
+            }
+        };
+        Self { _lock: lock.ok().filter(is_held) }
+    }
+}
+
 /// The machine for a job: the one that was asked for, or else the best.
-pub fn pick(places: &Places, on: Option<&str>, spec: &Spec) -> Result<Machine> {
+pub fn pick(places: &Places, on: Option<&str>, spec: &Spec) -> Result<(Machine, Choosing)> {
     if let Some(name) = on {
-        return named(name);
+        return named(name).map(|machine| (machine, Choosing { _lock: None }));
     }
     let mut machines = all(places, tailnet::read().as_ref());
     if machines.len() == 1 {
-        return Ok(Machine::Here);
+        return Ok((Machine::Here, Choosing { _lock: None }));
     }
+    let choosing = Choosing::wait(places);
     let environment = turn::name_of(&spec.environment);
     let offers = ask_all(&machines, |machine| offer_of(places, machine, &environment));
     // One that does not answer takes no jobs. It can well have no offload.
     let offers: Vec<Offer> = offers.into_iter().map(|offer| offer.unwrap_or_else(Offer::none)).collect();
     // When none can, this one says why not, or can do it after all, more slowly: another architecture, say.
     let chosen = choose(&offers, spec.arch.as_deref()).unwrap_or(0);
-    Ok(machines.swap_remove(chosen))
+    Ok((machines.swap_remove(chosen), choosing))
 }
 
 /// The jobs of each machine that answers.

@@ -728,6 +728,21 @@ mod between_machines {
     }
 
     #[test]
+    fn jobs_that_start_together_do_not_all_choose_the_same_machine() {
+        if runtime().is_none() {
+            return;
+        }
+        let Pair { desk, mac } = pair(ME, "slots = 2", "slots = 2\nshared = true");
+        let dir = project(&[]);
+        let jobs = [(); 4].map(|()| {
+            let args = ["--image", IMAGE, "--", "sleep", "1"];
+            desk.run(dir.path(), &args).stderr(Stdio::null()).spawn().unwrap()
+        });
+        assert!(jobs.into_iter().all(|mut job| job.wait().unwrap().success()));
+        assert_eq!(mac.list().len(), 2);
+    }
+
+    #[test]
     fn who_is_not_let_in_gets_nothing_and_who_is_sees_only_what_is_theirs() {
         if runtime().is_none() {
             return;

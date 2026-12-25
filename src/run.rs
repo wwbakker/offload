@@ -18,7 +18,7 @@ use crate::{
     failure::{Doing, Failure, Result},
     files::{self, Selection},
     follow::{self, Followed, INTERRUPTED, NOBODY_READS, say},
-    machines,
+    machines::{self, Choosing},
     places::Places,
     project::{self, Project},
     store,
@@ -41,12 +41,12 @@ pub fn run(places: &Places, args: &RunArgs) -> Result<u8> {
     let spec = describe(args, project, &chosen)?;
 
     let accepted = stop_on_interrupt(places)?;
-    let machine = machines::pick(places, args.on.as_deref(), &spec)?;
+    let (machine, choosing) = machines::pick(places, args.on.as_deref(), &spec)?;
     if machine != Machine::Here {
         say(&format!("on {}", machine.name()));
     }
     let mut link = client::reach(places, &machine)?;
-    let id = submit(&mut link, spec, &root)?;
+    let id = submit(&mut link, spec, &root, choosing)?;
     *accepted.lock().unwrap_or_else(PoisonError::into_inner) = Some((machine.clone(), id.clone()));
     // Only now can a Ctrl-C stop it, so only now may it run.
     wire::send(&mut link.output, &Known).doing(talking)?;
@@ -158,11 +158,14 @@ fn entry(root: &Path, path: &Path, included: bool) -> Result<Option<Entry>> {
 }
 
 /// Hand the job over, with the files the service asks for. Answers what it is called there.
-fn submit(link: &mut Link, spec: Spec, root: &Path) -> Result<String> {
+fn submit(link: &mut Link, spec: Spec, root: &Path, choosing: Choosing) -> Result<String> {
     let mut paths: Vec<PathBuf> = spec.entries.iter().map(|entry| entry.path.clone()).collect();
     wire::send(&mut link.output, &Request::Submit(Box::new(spec))).doing(talking)?;
+    let mut answer = wire::receive(&mut link.input).doing(talking)?;
+    // It is counted there now, also while its files are being sent.
+    drop(choosing);
     loop {
-        match wire::receive(&mut link.input).doing(talking)? {
+        match answer {
             Submitting::Accepted { id } => return Ok(id),
             Submitting::Refused(problem) => return Err(Failure::Refused(problem)),
             Submitting::Need(places) => {
@@ -183,6 +186,7 @@ fn submit(link: &mut Link, spec: Spec, root: &Path) -> Result<String> {
                     .filter(|(at, _)| !gone.contains(at))
                     .map(|(_, path)| path)
                     .collect();
+                answer = wire::receive(&mut link.input).doing(talking)?;
             }
         }
     }
