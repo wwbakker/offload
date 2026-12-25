@@ -3,6 +3,8 @@ name = "offload"
 version = "0.1.0"
 edition = "2024"
 description = "Run a command on whichever of your machines has room, as if it ran here"
+license = "MIT"
+repository = "https://github.com/wwbakker/offload"
 publish = false
 
 [lints.rust]

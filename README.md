@@ -36,6 +36,13 @@ offload serve --install
 Nothing is needed on a machine that only gives jobs. A project whose results depend on the processor says so in
 `offload.toml`, with `arch = "amd64"` or `arch = "arm64"`.
 
+## Who can run what
+
+A shared machine runs what it is sent, by whoever it lets in: the devices of its own owner, as Tailscale knows them, and
+who is named under `allow`. The commands run in containers, without privileges and with nothing of the machine mounted,
+but **a container is not a strong boundary: let in only people you trust**. The other way around, your jobs go by themselves
+only to machines of your own, since they have your source.
+
 ## Build
 
 Needs Rust, git, and Podman or Docker. It runs on Linux and macOS.
@@ -46,3 +53,7 @@ cargo test              # the tests in tests/ run real containers
 cargo test -- --ignored # also installs a service for a moment, under a name of its own
 cargo clippy --all-targets && cargo fmt --check
 ```
+
+## License
+
+[MIT](LICENSE)
