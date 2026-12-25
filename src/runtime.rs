@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Names the program to use, instead of the first that answers.
-const RUNTIME_VARIABLE: &str = "OFFLOAD_RUNTIME";
+pub const RUNTIME_VARIABLE: &str = "OFFLOAD_RUNTIME";
 /// How long a job that is stopped has to end by itself.
 const STOP_SECONDS: &str = "10";
 /// On all that is made here, to find it again.

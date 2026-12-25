@@ -22,7 +22,14 @@ pub enum Command {
     /// Stop a job. A second time does not wait for it to end by itself.
     Stop { job: String },
     /// Be the service that runs the jobs. It is started by itself when a job needs it.
-    Serve,
+    Serve {
+        /// Have it run from login on, instead of being it now
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Undo that
+        #[arg(long)]
+        uninstall: bool,
+    },
 }
 
 #[derive(Args)]

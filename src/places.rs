@@ -3,7 +3,7 @@
 use std::{env, path::PathBuf};
 
 /// One folder for all of it, instead of the usual places: for a second service beside the first.
-const HOME_VARIABLE: &str = "OFFLOAD_HOME";
+pub const HOME_VARIABLE: &str = "OFFLOAD_HOME";
 
 #[derive(Debug, Clone)]
 pub struct Places {
@@ -41,6 +41,11 @@ impl Places {
 
     pub fn log(&self) -> PathBuf {
         self.state.join("service.log")
+    }
+
+    /// Says which program was installed as the service, when one was.
+    pub fn installed(&self) -> PathBuf {
+        self.state.join("installed")
     }
 
     pub fn jobs(&self) -> PathBuf {

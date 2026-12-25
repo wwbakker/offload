@@ -121,8 +121,13 @@ A machine that takes jobs has Podman or Docker, and a small service. Podman is t
 a user of it has no more than their own rights. `OFFLOAD_RUNTIME` names another program.
 
 A job starts the service when there is none, and a newer `offload` replaces an older service that has nothing to do.
-A service started this way can end together with the terminal it was started from. `offload serve --install` is for a
-machine that others use: it runs the service from login on.
+A service started this way can end together with the terminal it was started from. `offload serve
+--install` runs it from login on, by systemd on Linux and launchd on macOS, and starts it again after a crash.
+`offload serve --uninstall` undoes that.
+
+What is installed is then the service, whichever `offload` asks. After an update in the same place, the next job
+restarts it with the new program, when it has nothing to do. It keeps the `PATH` it was installed with, to find
+`podman`: install it again when that changes. On Linux, `loginctl enable-linger` has it run before anybody logs in.
 
 To stop a job while its environment is built, `offload` ends the step that runs, so that the build fails and cleans up
 by itself. Podman that is told to end would leave the step running. The step is found by a host name that only this
@@ -181,6 +186,8 @@ A job stays with the machine it was given to. When that machine is lost, the job
 - **Build caches are thrown away** with the job's other writes (incremental compiler output, say). Naming
   caches to keep would make jobs influence each other.
 - **Containers are not a strong boundary.** Let in only people you trust.
+- **An environment can be built once more than needed.** When different environments that begin the same are first
+  built at the same moment, Podman has their common part twice, and builds what follows it again the next time.
 - **Architectures differ.** A Mac usually offers arm64, where results can differ from amd64.
 - A file that is saved while the files are being listed can be in the job in either version.
 
@@ -216,7 +223,7 @@ Linux machine: 32 ms to start and about 39 MB for an idle service, which is good
 ## Built so far
 
 On Linux and macOS, on the machine you are at: `run`, `list`, `logs`, `stop` and `serve`, with slots and a queue. No other machine is found
-yet: `machines`, `--on` and `serve --install` are not there, and of `machine.toml` only `slots` is read.
+yet: `machines` and `--on` are not there, and of `machine.toml` only `slots` is read.
 
 Tried with the unit tests of a project of 1,600 files (3,436 tests), on one Linux machine of 16 threads with
 rootless Podman:
@@ -242,5 +249,6 @@ Not tried yet:
 - A job on another machine, with its environment there already, is faster than running it here, also with several
   at once.
 - The service can tell who calls through Tailscale on Linux and on macOS.
+- Installing the service on macOS. On Linux it is.
 - Stopping a build on macOS. It is tried on Linux with Podman as a service, which is how macOS has it.
 - A job goes on when the network drops, as it does now when its caller is killed.

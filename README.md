@@ -10,6 +10,7 @@ offload run --image docker.io/library/node:24 -- node --version
 offload list
 offload logs <job>      # also after the terminal it ran in is gone
 offload stop <job>
+offload serve --install # have the service run from login on, instead of from the first job
 ```
 
 Say what your project runs in with an `offload.Dockerfile`, or an image and a setup command in `offload.toml`.
@@ -24,5 +25,6 @@ Needs Rust, git, and Podman or Docker. It runs on Linux and macOS.
 ```sh
 cargo install --path .
 cargo test              # the tests in tests/ run real containers
+cargo test -- --ignored # also installs a service for a moment, under a name of its own
 cargo clippy --all-targets && cargo fmt --check
 ```

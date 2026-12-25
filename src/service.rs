@@ -71,8 +71,11 @@ struct Service {
 
 /// Which program this is.
 pub fn build_id() -> String {
-    let hash = env::current_exe().and_then(|path| crate::store::hash_of(&path));
-    hash.map_or_else(|_| "unknown".into(), |hash| hash[..16].to_owned())
+    env::current_exe().map_or_else(|_| "unknown".into(), |path| build_of(&path))
+}
+
+pub fn build_of(program: &Path) -> String {
+    crate::store::hash_of(program).map_or_else(|_| "unknown".into(), |hash| hash[..16].to_owned())
 }
 
 fn now() -> u64 {

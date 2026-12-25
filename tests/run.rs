@@ -5,6 +5,7 @@ use std::{
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::Path,
     process::{Child, Command, Output, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -14,16 +15,29 @@ use tempfile::TempDir;
 const IMAGE: &str = "docker.io/library/alpine:3";
 
 fn runtime() -> Option<&'static str> {
-    let found = ["podman", "docker"].into_iter().find(|program| {
-        Command::new(program)
-            .args(["version", "--format", "{{.Server.Version}}"])
-            .output()
-            .is_ok_and(|answer| answer.status.success())
-    });
-    if found.is_none() {
-        eprintln!("skipped: no podman or docker answers");
-    }
-    found
+    static FOUND: OnceLock<Option<&'static str>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let found = ["podman", "docker"].into_iter().find(|program| {
+            Command::new(program)
+                .args(["version", "--format", "{{.Server.Version}}"])
+                .output()
+                .is_ok_and(|answer| answer.status.success())
+        });
+        match found {
+            Some(runtime) => build_what_is_shared(runtime),
+            None => eprintln!("skipped: no podman or docker answers"),
+        }
+        found
+    })
+}
+
+/// What the environments here have in common is there before any test. Built for several at the same time it is
+/// there more than once, and Podman then builds what comes after it once more: see the limits in the design.
+fn build_what_is_shared(runtime: &str) {
+    let dir = project(&[("Dockerfile", &format!("FROM {IMAGE}\nWORKDIR /work\n"))]);
+    let built =
+        Command::new(runtime).args(["build", "--quiet", "."]).current_dir(dir.path()).output().unwrap();
+    assert!(built.status.success(), "{built:?}");
 }
 
 fn project(files: &[(&str, &str)]) -> TempDir {
@@ -502,4 +516,66 @@ fn stop_a_build(runtime: &str, name: &str) {
     ask(&["untag", &own]);
     assert!(!still_runs);
     assert_eq!(text(&left.stdout), "");
+}
+
+/// Not run by itself: it adds a service to the system it runs on, under a name of its own, and takes it away.
+#[test]
+#[ignore = "installs a service for the current user"]
+fn an_installed_service_runs_the_jobs_and_is_restarted() {
+    if runtime().is_none() {
+        return;
+    }
+    let machine = Machine::new(1);
+    let dir = project(&[]);
+    let hello = || {
+        let done = machine.ran(dir.path(), &["--image", IMAGE, "--", "echo", "hello"]);
+        assert_eq!((done.status.code(), text(&done.stdout)), (Some(0), "hello".into()), "{done:?}");
+    };
+    let pid =
+        || fs::read_to_string(machine.home.path().join("state/service.lock")).unwrap().trim().to_owned();
+    let parent = || {
+        let asked = Command::new("ps").args(["-o", "ppid=", "-p", &pid()]).output().unwrap();
+        let parent = text(&asked.stdout).trim().to_owned();
+        text(&Command::new("ps").args(["-o", "comm=", "-p", &parent]).output().unwrap().stdout)
+    };
+    let by_the_system = || ["systemd", "/sbin/launchd", "launchd"].contains(&parent().trim());
+
+    // In place of one that was started by a job.
+    hello();
+    let first = pid();
+    let installed = machine.told(&["serve", "--install"]);
+    let done = std::panic::catch_unwind(|| {
+        assert!(installed.status.success(), "{installed:?}");
+        assert!(pid() != first && by_the_system());
+        hello();
+        // After a crash the system starts it again; after an end that was asked for, the next job does.
+        let second = pid();
+        machine.kill_service("-KILL");
+        until("it is started again", || pid() != second);
+        hello();
+        let third = pid();
+        machine.kill_service("-TERM");
+        hello();
+        assert!(pid() != third && by_the_system());
+        // Not while there is work.
+        let mut job = machine
+            .run(dir.path(), &["--image", IMAGE, "--", "sh", "-c", LASTS])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        until("it runs", || machine.list().iter().any(|(_, state)| state == "running"));
+        assert_eq!(machine.told(&["serve", "--install"]).status.code(), Some(125));
+        let id = machine.list().into_iter().find(|(_, state)| state == "running").unwrap().0;
+        assert!(machine.told(&["stop", &id]).status.success());
+        job.wait().unwrap();
+        // A second time over the first.
+        until("its slot is free", || machine.told(&["serve", "--install"]).status.success());
+        hello();
+    });
+    let undone = machine.told(&["serve", "--uninstall"]);
+    done.unwrap();
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(machine.told(&["serve", "--uninstall"]).status.code(), Some(0));
+    hello();
+    assert!(!machine.home.path().join("state/installed").exists());
 }

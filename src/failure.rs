@@ -41,7 +41,9 @@ pub enum Failure {
     #[error("the service could not be started:\n{0}")]
     NoService(String),
 
-    #[error("a service of another version of offload is busy: wait for its jobs, or stop them")]
+    #[error(
+        "a service of another version of offload runs: wait for its jobs or stop them, or install this one with offload serve --install"
+    )]
     OtherService,
 
     #[error("{0}")]

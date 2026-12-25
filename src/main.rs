@@ -10,6 +10,7 @@ mod dockerfile;
 mod failure;
 mod files;
 mod follow;
+mod install;
 mod job;
 mod journal;
 mod keep;
@@ -41,7 +42,9 @@ fn main() -> ExitCode {
         Command::List => list::list(&places).map(|()| 0),
         Command::Logs { job } => follow::logs(&places, &job),
         Command::Stop { job } => client::stop(&places, &job).map(|()| 0),
-        Command::Serve => service::serve(places).map(|()| 0),
+        Command::Serve { install: true, .. } => install::install(&places).map(|()| 0),
+        Command::Serve { uninstall: true, .. } => install::uninstall(&places).map(|()| 0),
+        Command::Serve { .. } => service::serve(places).map(|()| 0),
     };
     match ended {
         Ok(code) => ExitCode::from(code),
