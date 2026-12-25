@@ -125,7 +125,8 @@ A service started this way can end together with the terminal it was started fro
 machine that others use: it runs the service from login on.
 
 To stop a job while its environment is built, `offload` ends the step that runs, so that the build fails and cleans up
-by itself. Podman that is told to end would leave the step running. A build that is at no step for 10 seconds, or is
+by itself. Podman that is told to end would leave the step running. The step is found by a host name that only this
+build was given; on macOS, `podman machine ssh` looks for it in the virtual machine. A build that is at no step for 10 seconds, or is
 stopped twice, is told to end after all, and can then leave a container that `podman ps --external` shows.
 
 When the service ends, its jobs end. After a crash, the next service removes the containers that were left, and says
@@ -214,7 +215,7 @@ Linux machine: 32 ms to start and about 39 MB for an idle service, which is good
 
 ## Built so far
 
-On this machine: `run`, `list`, `logs`, `stop` and `serve`, with slots and a queue. No other machine is found
+On Linux and macOS, on the machine you are at: `run`, `list`, `logs`, `stop` and `serve`, with slots and a queue. No other machine is found
 yet: `machines`, `--on` and `serve --install` are not there, and of `machine.toml` only `slots` is read.
 
 Tried with the unit tests of a project of 1,600 files (3,436 tests), on one Linux machine of 16 threads with
@@ -241,5 +242,5 @@ Not tried yet:
 - A job on another machine, with its environment there already, is faster than running it here, also with several
   at once.
 - The service can tell who calls through Tailscale on Linux and on macOS.
-- The program built for macOS runs there.
+- Stopping a build on macOS. It is tried on Linux with Podman as a service, which is how macOS has it.
 - A job goes on when the network drops, as it does now when its caller is killed.

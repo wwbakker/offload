@@ -19,7 +19,7 @@ At most a few jobs run at once, and the others wait. `slots = 4` in `~/.config/o
 
 ## Build
 
-Needs Rust, git, and Podman or Docker.
+Needs Rust, git, and Podman or Docker. It runs on Linux and macOS.
 
 ```sh
 cargo install --path .

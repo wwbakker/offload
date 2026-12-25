@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::Path,
     process::{Child, Command, Output, Stdio},
     thread,
@@ -399,7 +399,9 @@ fn a_job_ends_whenever_it_is_told_to() {
     let ends = |mut job: Child, when: &str| {
         assert!(Command::new("kill").args(["-INT", &job.id().to_string()]).status().unwrap().success());
         until(&format!("it has ended, told so {when}"), || job.try_wait().unwrap().is_some());
-        assert_eq!(job.wait().unwrap().code(), Some(130), "{when}");
+        let ended = job.wait().unwrap();
+        // Told so before it listens, it is ended as any program is, and has asked for nothing yet.
+        assert!(ended.code() == Some(130) || ended.signal() == Some(2), "{when}: {ended:?}");
         until(&format!("its job has too, {when}"), || {
             !["waiting", "preparing", "running"].into_iter().any(is)
         });
@@ -441,28 +443,63 @@ fn a_job_that_is_told_to_end_as_it_starts_does_end() {
 /// Podman that is told to end leaves the step running and its container behind.
 #[test]
 fn a_build_that_is_stopped_leaves_nothing() {
-    let Some(runtime) = runtime() else { return };
+    if let Some(runtime) = runtime() {
+        stop_a_build(runtime, "here");
+    }
+}
+
+/// As it is on macOS, where the containers are in a virtual machine: `podman` only talks to a service.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_elsewhere_that_is_stopped_leaves_nothing() {
+    if runtime() != Some("podman") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = format!("unix://{}", dir.path().join("podman.sock").display());
+    let mut service = Command::new("podman")
+        .args(["system", "service", "--time", "0", &socket])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let far = dir.path().join("far");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = 'machine ssh' ]; then shift 2; exec sh -c \"$*\"; fi\n\
+         exec podman --remote --url {socket} \"$@\"\n"
+    );
+    fs::write(&far, script).unwrap();
+    fs::set_permissions(&far, fs::Permissions::from_mode(0o755)).unwrap();
+    until("the service answers", || {
+        Command::new(&far).arg("info").output().is_ok_and(|answer| answer.status.success())
+    });
+    let done = std::panic::catch_unwind(|| stop_a_build(far.to_str().unwrap(), "far"));
+    service.kill().unwrap();
+    service.wait().unwrap();
+    done.unwrap();
+}
+
+fn stop_a_build(runtime: &str, name: &str) {
     let machine = Machine::new(1);
-    let own = format!("offload-test-{}", std::process::id());
-    let podman = |args: &[&str]| Command::new(runtime).args(args).output().unwrap();
+    let own = format!("offload-test-{name}-{}", std::process::id());
+    let ask = |args: &[&str]| Command::new(runtime).args(args).output().unwrap();
     // A base of its own, whose name is in that of the build's container.
-    let built = podman(&["tag", IMAGE, &own]);
+    let built = ask(&["tag", IMAGE, &own]);
     assert!(built.status.success(), "{built:?}");
     // A step of another user, that does not listen to being asked. Its time is what it is known by.
-    let time = format!("7{}", std::process::id());
+    let time = format!("7{}.{}", std::process::id(), name.len());
     let dockerfile = format!("FROM localhost/{own}\nUSER 1000\nRUN trap '' TERM INT; sleep {time}; true\n");
     let dir = project(&[("offload.Dockerfile", &dockerfile)]);
-    let step_runs = || {
-        let found = Command::new("pgrep").args(["-f", &format!("^sleep {time}$")]).output().unwrap();
-        found.status.success()
-    };
-    let mut job = machine.run(dir.path(), &["--", "true"]).spawn().unwrap();
+    // Seen from a container: a step may run in a virtual machine.
+    let step = format!("^sleep {time}$");
+    let step_runs = || ask(&["run", "--rm", "--pid=host", IMAGE, "pgrep", "-f", &step]).status.success();
+    let mut job = machine.run(dir.path(), &["--", "true"]).env("OFFLOAD_RUNTIME", runtime).spawn().unwrap();
     until("the step runs", step_runs);
     assert!(Command::new("kill").args(["-INT", &job.id().to_string()]).status().unwrap().success());
     until("it has ended", || job.try_wait().unwrap().is_some());
     assert_eq!(job.wait().unwrap().code(), Some(130));
-    assert!(!step_runs());
-    let left = podman(&["ps", "-a", "--external", "--filter", &format!("name={own}"), "-q"]);
-    podman(&["untag", &own]);
+    let still_runs = step_runs();
+    let left = ask(&["ps", "-a", "--external", "--filter", &format!("name={own}"), "-q"]);
+    ask(&["untag", &own]);
+    assert!(!still_runs);
     assert_eq!(text(&left.stdout), "");
 }

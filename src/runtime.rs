@@ -1,8 +1,9 @@
 //! What runs containers: `podman` or `docker`, through their command line, which is the same for both.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env, fs,
+    hash::{BuildHasher, RandomState},
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -11,10 +12,7 @@ use std::{
     thread,
 };
 
-use rustix::{
-    io::Errno,
-    process::{Pid, Signal, kill_process},
-};
+use rustix::process::{Pid, Signal, kill_process};
 use serde::Deserialize;
 
 use crate::{
@@ -93,6 +91,27 @@ impl Runtime {
         Err(Failure::NoRuntime(problems.join("\n")))
     }
 
+    /// It is also called `docker` on some machines.
+    fn is_podman(&self) -> bool {
+        self.ask("reading the version", &mut self.command(&["--version"]))
+            .is_ok_and(|said| said.contains("podman"))
+    }
+
+    /// End the steps of the build with this mark, where they run. Answers whether there were any.
+    fn end_steps(&self, mark: &str) -> bool {
+        let doing = "ending a build";
+        let script = script_to_end(mark);
+        let asked = &mut self.command(&["info", "--format", "{{.Host.ServiceIsRemote}}"]);
+        // On macOS containers run in a virtual machine, and `podman` here only talks to it.
+        let is_elsewhere = self.ask(doing, asked).is_ok_and(|answer| answer == "true");
+        let ended = if is_elsewhere {
+            self.command(&["machine", "ssh", &script]).output()
+        } else {
+            Command::new("sh").args(["-c", &script]).stdin(Stdio::null()).process_group(0).output()
+        };
+        ended.is_ok_and(|output| !output.stdout.trim_ascii().is_empty())
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         // In a group of its own: a Ctrl-C is for the service, which stops its jobs itself.
@@ -122,6 +141,13 @@ impl Runtime {
         let id_dir = tempfile::tempdir().doing(|| "no temporary folder".into())?;
         let id_file = id_dir.path().join("image");
         let mut command = self.command(&["build", "--label", LABEL]);
+        let mark = self
+            .is_podman()
+            .then(|| format!("offload-build-{:016x}", RandomState::new().hash_one(std::process::id())));
+        if let Some(mark) = &mark {
+            // It is no part of the image, nor of what Podman compares to use a step again.
+            command.arg(format!("--add-host={mark}:127.0.0.1"));
+        }
         command
             .args(platform(arch))
             .arg("--file")
@@ -136,7 +162,7 @@ impl Runtime {
             show(bytes);
         };
         let built = stopping
-            .during(Active::Build(Build { runtime: self.clone(), process: child.id() }), || {
+            .during(Active::Build(Build { runtime: self.clone(), process: child.id(), mark }), || {
                 heard(child, &hear)
             })
             .doing(|| "the build could not be followed".into())?;
@@ -294,62 +320,32 @@ impl Container {
 pub struct Build {
     runtime: Runtime,
     process: u32,
+    /// A host name that only this build's steps know, by which they are found. Only Podman needs it.
+    mark: Option<String>,
 }
 
 impl Build {
     /// End the build. Podman that is told to end leaves the step it is at running, and a container behind. When
-    /// the step ends instead, the build fails and cleans up. So a build that is at no step is only told to end
-    /// `at_once`, or where steps are not processes of this machine: there the runtime sees to them.
+    /// the step ends instead, the build fails and cleans up. So a build of Podman's that is at no step is only
+    /// told to end `at_once`.
     pub fn stop(&self, at_once: bool) {
-        let steps = steps_of(self.process);
-        for step in steps.iter().flatten() {
-            // Another user's, when the Dockerfile has one: Podman may end it then.
-            if !signal(*step, Signal::KILL) {
-                let _ = self.runtime.command(&["unshare", "kill", "-KILL", &step.to_string()]).output();
-            }
-        }
-        if steps.is_none_or(|steps| steps.is_empty() && at_once) {
-            signal(self.process, Signal::TERM);
+        let step_ended = self.mark.as_ref().is_some_and(|mark| self.runtime.end_steps(mark));
+        if !step_ended && (at_once || self.mark.is_none()) {
+            let pid = i32::try_from(self.process).ok().and_then(Pid::from_raw);
+            // It may have ended by itself just now.
+            let _ = pid.map(|pid| kill_process(pid, Signal::TERM));
         }
     }
 }
 
-/// Answers whether it could be done, or need not be any more.
-fn signal(process: u32, signal: Signal) -> bool {
-    let pid = i32::try_from(process).ok().and_then(Pid::from_raw);
-    pid.is_none_or(|pid| kill_process(pid, signal) != Err(Errno::PERM))
-}
-
-/// The steps that a build runs now: what is under it and is the first process of a container. Nothing where
-/// processes cannot be looked at this way, or the build runs its steps elsewhere.
-fn steps_of(build: u32) -> Option<Vec<u32>> {
-    let mut parents = BTreeMap::new();
-    let mut firsts = Vec::new();
-    for entry in fs::read_dir("/proc").ok()?.flatten() {
-        let Some(process) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
-        // One that has just ended is not under anything.
-        let Ok(status) = fs::read_to_string(entry.path().join("status")) else { continue };
-        let (parent, is_first) = place_of(&status)?;
-        parents.insert(process, parent);
-        if is_first {
-            firsts.push(process);
-        }
-    }
-    let is_podman =
-        fs::read_to_string(format!("/proc/{build}/comm")).is_ok_and(|name| name.trim() == "podman");
-    let is_under = |process: &u32| {
-        std::iter::successors(Some(*process), |at| parents.get(at).copied()).any(|above| above == build)
-    };
-    is_podman.then(|| firsts.into_iter().filter(is_under).collect())
-}
-
-/// A process's parent, and whether it is the first of a container, from its `status` in `/proc`.
-fn place_of(status: &str) -> Option<(u32, bool)> {
-    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
-    let numbers: Vec<&str> = field("NSpid:")?.split_whitespace().collect();
-    Some((field("PPid:")?.trim().parse().ok()?, numbers.len() > 1 && numbers.last() == Some(&"1")))
+/// Ends what has `mark` among its hosts, and says what. Podman's `unshare` is needed to look at the processes of
+/// other users in a container, and to end them, unless it is root that runs them.
+fn script_to_end(mark: &str) -> String {
+    format!(
+        "own=; [ \"$(id -u)\" = 0 ] || own='podman unshare'; \
+         for p in $($own grep -ls {mark} /proc/[0-9]*/root/etc/hosts | cut -d/ -f3); \
+         do $own kill -KILL $p && echo $p; done"
+    )
 }
 
 /// Variables that the runtime itself would act on.
@@ -438,19 +434,4 @@ fn header_for(kind: tar::EntryType, mode: u32, modified: u64, owner: Owner) -> t
     header.set_gid(owner.gid);
     header.set_size(0);
     header
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_step_is_known_by_being_first_in_a_container() {
-        let status =
-            |numbers: &str| format!("Name:\tsh\nPid:\t70\nPPid:\t60\nNSpid:\t{numbers}\nThreads:\t1\n");
-        assert_eq!(place_of(&status("70\t1")), Some((60, true)));
-        assert_eq!(place_of(&status("70\t12")), Some((60, false)));
-        assert_eq!(place_of(&status("1")), Some((60, false)), "the first of the machine itself");
-        assert_eq!(place_of("Name:\tsh\n"), None);
-    }
 }
