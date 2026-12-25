@@ -1,17 +1,20 @@
 //! Following a job: its output goes where this program's does, and its results into the project.
 
 use std::{
-    fs,
+    env, fs,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
 use crate::{
     OWN_FAILURE,
-    client::{self, talking},
+    client::{self, Machine, talking},
+    config::is_inside,
     failure::{Doing, Failure, Result},
     files::RESULTS_DIR,
+    machines,
     places::Places,
+    tailnet,
     wire::{self, Event, Frame, Kind, Outcome, Reply, Request, Summary},
 };
 
@@ -24,14 +27,30 @@ pub fn say(line: &str) {
 }
 
 /// Follow a job that was started before, from its start.
-pub fn logs(places: &Places, id: &str) -> Result<u8> {
-    let mut link = client::reach(places)?;
+pub fn logs(places: &Places, on: Option<&str>, id: &str) -> Result<u8> {
+    let machine = machines::that_has(places, on, id)?;
+    let mut link = client::reach(places, &machine)?;
     wire::send(&mut link.output, &Request::Follow { id: id.to_owned() }).doing(talking)?;
     let summary =
         wire::receive::<Reply<Summary>>(&mut link.input).doing(talking)?.map_err(Failure::Refused)?;
-    match follow(&mut link.input, id, &summary.root)? {
+    let root = if is_from_here(&machine, &summary) && summary.root.is_dir() {
+        summary.root
+    } else {
+        // Its project is on another machine.
+        env::current_dir().doing(|| "the current folder is not known".into())?
+    };
+    match follow(&mut link.input, id, &root)? {
         Followed::Ended(outcome) => Ok(code_of(outcome)),
         Followed::NobodyReads => Ok(NOBODY_READS),
+    }
+}
+
+/// Whether a job was asked for on this machine.
+fn is_from_here(machine: &Machine, job: &Summary) -> bool {
+    match (machine, &job.from) {
+        (Machine::Here, from) => from.is_none(),
+        (Machine::There { .. }, Some(from)) => tailnet::read().is_some_and(|net| net.name == from.machine),
+        (Machine::There { .. }, None) => false,
     }
 }
 
@@ -79,6 +98,13 @@ pub fn follow(input: &mut impl Read, id: &str, root: &Path) -> Result<Followed> 
                 }
                 Event::Preparing | Event::Started => Ok(()),
                 Event::Result { into } => {
+                    // Another machine said it, and it says where files are written.
+                    if !is_inside(&into) {
+                        return Err(Failure::Refused(format!(
+                            "a result is for {}, outside the project",
+                            into.display()
+                        )));
+                    }
                     keep(input, &results_of(root, id)?.join(into))?;
                     any_result = true;
                     Ok(())

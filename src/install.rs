@@ -8,17 +8,25 @@ use std::{
 };
 
 use crate::{
-    client,
+    client::{self, Machine},
     failure::{Doing, Failure, Result},
     follow::say,
     places::{HOME_VARIABLE, Places},
     runtime::RUNTIME_VARIABLE,
+    tailnet::TAILSCALE_VARIABLE,
 };
 
 /// What of the environment the service needs as it is here. The system starts it with little of its own, and
 /// often without the folder `podman` is in.
-const PASSED_ON: [&str; 6] =
-    ["PATH", HOME_VARIABLE, RUNTIME_VARIABLE, "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"];
+const PASSED_ON: [&str; 7] = [
+    "PATH",
+    HOME_VARIABLE,
+    RUNTIME_VARIABLE,
+    TAILSCALE_VARIABLE,
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
 
 /// What is written for the system.
 struct Unit {
@@ -71,7 +79,7 @@ pub fn install(places: &Places) -> Result<()> {
         }
     }
     fs::write(places.installed(), format!("{}\n", unit.program.display())).doing(writing)?;
-    client::reach(places)?;
+    client::reach(places, &Machine::Here)?;
     say(&format!("the service runs, and starts again when you log in: {}", file.display()));
     Ok(())
 }

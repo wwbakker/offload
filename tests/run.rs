@@ -66,6 +66,8 @@ impl Machine {
     fn command(&self, dir: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_offload"));
         command.args(args).current_dir(dir).env("OFFLOAD_HOME", self.home.path());
+        // Never the real network: a test must not give work to somebody's machines. There is none, or a pretended one.
+        command.env("OFFLOAD_TAILSCALE", self.home.path().join("tailscale"));
         command
     }
 
@@ -91,6 +93,10 @@ impl Machine {
             .filter(|row| row.len() > 2)
             .map(|row| (row[0].clone(), row[1].clone()))
             .collect()
+    }
+
+    fn configure(&self, config: &str) {
+        fs::write(self.home.path().join("config/machine.toml"), config).unwrap();
     }
 
     fn kill_service(&self, signal: &str) {
@@ -578,4 +584,182 @@ fn an_installed_service_runs_the_jobs_and_is_restarted() {
     assert_eq!(machine.told(&["serve", "--uninstall"]).status.code(), Some(0));
     hello();
     assert!(!machine.home.path().join("state/installed").exists());
+}
+
+/// Two machines on this one, `desk` and `mac`, each with an address of its own and a Tailscale that is only a script.
+/// That takes addresses that macOS does not have by itself.
+#[cfg(target_os = "linux")]
+mod between_machines {
+    use std::{
+        net::TcpStream,
+        sync::atomic::{AtomicU8, Ordering},
+    };
+
+    use super::*;
+
+    const ME: (u8, &str) = (1, "me@example.com");
+    const FRIEND: (u8, &str) = (2, "friend@example.com");
+
+    struct Pair {
+        desk: Machine,
+        mac: Machine,
+    }
+
+    /// `desk` is of `who`, and `mac` is mine.
+    fn pair(who: (u8, &str), desk_config: &str, mac_config: &str) -> Pair {
+        static PAIRS: AtomicU8 = AtomicU8::new(1);
+        let [_, _, high, low] = std::process::id().to_be_bytes();
+        let pair = PAIRS.fetch_add(1, Ordering::Relaxed);
+        let (desk_address, mac_address) = (
+            format!("127.{}.{low}.{pair}", 100 + high % 100),
+            format!("127.{}.{low}.{}", 100 + high % 100, pair + 100),
+        );
+        let pair = Pair { desk: Machine::new(1), mac: Machine::new(1) };
+        let node = |name: &str, user: u8, address: &str| {
+            format!(
+                r#"{{"DNSName": "{name}.x.ts.net.", "OS": "linux", "UserID": {user}, "TailscaleIPs": ["{address}"], "Online": true}}"#
+            )
+        };
+        let desk = node("desk", who.0, &desk_address);
+        let mac = node("mac", ME.0, &mac_address);
+        for (machine, own, other) in [(&pair.desk, &desk, &mac), (&pair.mac, &mac, &desk)] {
+            let home = machine.home.path();
+            let status =
+                format!(r#"{{"BackendState": "Running", "Self": {own}, "Peer": {{"other": {other}}}}}"#);
+            fs::write(home.join("status"), status).unwrap();
+            let caller = format!(
+                r#"{{"Node": {{"Name": "desk.x.ts.net.", "User": {}}}, "UserProfile": {{"LoginName": "{}"}}}}"#,
+                who.0, who.1
+            );
+            fs::write(home.join("whois"), caller).unwrap();
+            fs::write(home.join("tailscale"), format!("#!/bin/sh\nexec cat '{}'/$1\n", home.display()))
+                .unwrap();
+            fs::set_permissions(home.join("tailscale"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        pair.desk.configure(desk_config);
+        pair.mac.configure(mac_config);
+        // Its service is there before anybody calls.
+        assert!(pair.mac.told(&["list", "--on", "here"]).status.success());
+        if mac_config.contains("shared = true") {
+            until("mac listens", || TcpStream::connect((mac_address.as_str(), 7664)).is_ok());
+        }
+        pair
+    }
+
+    #[test]
+    fn a_job_runs_on_the_other_machine_as_it_would_here() {
+        if runtime().is_none() {
+            return;
+        }
+        let Pair { desk, mac } = pair(ME, "slots = 0", "slots = 2\nshared = true");
+        let config = format!("image = \"{IMAGE}\"\n[files]\ninclude = [\".secret\"]\n");
+        let dir = project(&[("offload.toml", &config), ("source", "from desk"), (".secret", "very secret")]);
+        let script = "cat source .secret; echo $NAME; echo made > result; exit 3";
+        let args = ["--out", "result", "--env", "NAME=value", "--", "sh", "-c", script];
+        let done = desk.ran(dir.path(), &args);
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        assert_eq!(text(&done.stdout), "from deskvery secretvalue");
+        assert!(text(&done.stderr).contains("on mac"), "{done:?}");
+        let [(id, state)] = mac.list().try_into().unwrap();
+        assert_eq!(state, "exit 3");
+        let result = dir.path().join(".offload").join(&id).join("result");
+        assert_eq!(fs::read_to_string(&result).unwrap(), "made\n");
+        // Where it is, is found out, and its results come back to the project from anywhere.
+        fs::remove_file(&result).unwrap();
+        let again = desk.told(&["logs", &id]);
+        assert_eq!((again.status.code(), &again.stdout), (Some(3), &done.stdout));
+        assert_eq!(fs::read_to_string(&result).unwrap(), "made\n");
+        assert!(text(&desk.told(&["list"]).stdout).starts_with(&format!("{id}  mac  exit 3")));
+        let found = Command::new("grep").args(["-r", "very secret"]).arg(mac.home.path()).output().unwrap();
+        assert_eq!(text(&found.stdout), "", "it is not kept there");
+        // This one says itself that it takes nothing.
+        let refused = desk.ran(dir.path(), &["--on", "desk", "--", "true"]);
+        assert_eq!(refused.status.code(), Some(125));
+        assert!(text(&refused.stderr).contains("takes no jobs"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_job_goes_where_there_is_room_and_goes_on_without_its_caller() {
+        if runtime().is_none() {
+            return;
+        }
+        let Pair { desk, mac } = pair(ME, "slots = 1", "slots = 1\nshared = true");
+        let dir = project(&[]);
+        let start = || {
+            let args = ["--image", IMAGE, "--", "sh", "-c", LASTS];
+            desk.run(dir.path(), &args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+        };
+        let on = |machine: &str| {
+            let jobs = text(&desk.told(&["list", "--on", machine]).stdout);
+            jobs.contains("running").then(|| jobs.split_whitespace().next().unwrap().to_owned())
+        };
+        let mut first = start();
+        until("it runs here, as both are free", || on("here").is_some());
+        let mut second = start();
+        until("it runs on mac", || on("mac").is_some());
+        let shown = text(&desk.told(&["machines"]).stdout);
+        assert_eq!(shown.matches("0 of 1 slots free").count(), 2, "{shown}");
+
+        second.kill().unwrap();
+        second.wait().unwrap();
+        let id = on("mac").unwrap();
+        assert!(desk.told(&["stop", &id]).status.success());
+        assert_eq!(desk.told(&["logs", &id]).status.code(), Some(130));
+        assert_eq!(containers(&id), "");
+        // As does a Ctrl-C, over there.
+        let mut third = start();
+        until("it runs on mac", || on("mac").is_some());
+        assert!(Command::new("kill").args(["-INT", &third.id().to_string()]).status().unwrap().success());
+        assert_eq!(third.wait().unwrap().code(), Some(130));
+        until("it was stopped there", || {
+            mac.list().iter().filter(|(_, state)| state == "stopped").count() == 2
+        });
+
+        // When it is gone, what waits for it is told.
+        let mut last = start();
+        until("it runs on mac", || on("mac").is_some());
+        mac.kill_service("-KILL");
+        assert_eq!(last.wait().unwrap().code(), Some(125));
+        assert!(text(&desk.told(&["machines"]).stdout).contains("does not answer"));
+        assert!(desk.told(&["stop", &on("here").unwrap()]).status.success());
+        assert_eq!(first.wait().unwrap().code(), Some(130));
+        // For the next service there to clean up.
+        assert!(mac.told(&["list", "--on", "here"]).status.success());
+    }
+
+    #[test]
+    fn who_is_not_let_in_gets_nothing_and_who_is_sees_only_what_is_theirs() {
+        if runtime().is_none() {
+            return;
+        }
+        let Pair { desk, mac } = pair(FRIEND, "slots = 0", "slots = 2\nshared = true");
+        let dir = project(&[]);
+        let hello = ["--image", IMAGE, "--", "echo", "hello"];
+        assert!(mac.ran(dir.path(), &[&["--on", "here"], hello.as_slice()].concat()).status.success());
+        let mine = mac.list().remove(0).0;
+        let on_mac = [&["--on", "mac"], hello.as_slice()].concat();
+        let refused = desk.ran(dir.path(), &on_mac);
+        assert_eq!(refused.status.code(), Some(125));
+        assert!(text(&refused.stderr).contains("does not let you in"), "{refused:?}");
+        assert_eq!(desk.told(&["list", "--on", "mac"]).status.code(), Some(125));
+
+        mac.configure("slots = 2\nshared = true\nallow = [\"friend@example.com\"]");
+        // Somebody else's machine is not given anything by itself.
+        assert_eq!(desk.ran(dir.path(), &hello).status.code(), Some(125));
+        assert!(!text(&desk.told(&["machines"]).stdout).contains("mac"));
+        let done = desk.ran(dir.path(), &on_mac);
+        assert_eq!((done.status.code(), text(&done.stdout)), (Some(0), "hello".into()), "{done:?}");
+        let seen = text(&desk.told(&["list", "--on", "mac"]).stdout);
+        assert!(seen.lines().count() == 1 && !seen.contains(&mine), "{seen}");
+        for ask in ["logs", "stop"] {
+            let answer = desk.told(&[ask, &mine, "--on", "mac"]);
+            assert_eq!((answer.status.code(), text(&answer.stdout)), (Some(125), String::new()));
+        }
+        desk.configure("slots = 0\nuse = [\"mac\"]");
+        assert!(desk.ran(dir.path(), &hello).status.success());
+
+        mac.configure("slots = 2\nallow = [\"friend@example.com\"]");
+        let refused = desk.ran(dir.path(), &on_mac);
+        assert!(text(&refused.stderr).contains("does not take jobs of other machines"), "{refused:?}");
+    }
 }

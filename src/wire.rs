@@ -3,13 +3,19 @@
 
 use std::{
     io::{self, Read, Write},
+    net::TcpStream,
     path::PathBuf,
+    time::Duration,
 };
+
+use rustix::net::sockopt;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Changed when an older program would misread what is said.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
+/// Where a machine takes the jobs of others.
+pub const PORT: u16 = 7664;
 /// What is read before it is believed.
 const LONGEST_FRAME: u32 = 256 * 1024 * 1024;
 /// How much of a file is in one frame.
@@ -108,18 +114,23 @@ pub struct Welcome {
     pub build: String,
     /// Nothing runs or waits.
     pub idle: bool,
+    /// Why this caller is not listened to.
+    #[serde(default)]
+    pub turned_away: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Answered with `Submitting`, until it is accepted, and then with the job's journal.
     Submit(Box<Spec>),
-    /// Answered with the job's journal from its start.
+    /// Answered with `Reply<Summary>`, and then the job's journal from its start.
     Follow { id: String },
     /// Answered with `Reply<()>`. A second one does not wait for the job to end by itself.
     Stop { id: String },
-    /// Answered with `Reply<Vec<Listed>>`.
+    /// Answered with `Reply<Vec<Listed>>`: the jobs this caller may see.
     List,
+    /// What the machine can do for a job in this environment. Answered with `Reply<Offer>`.
+    Offer { environment: String },
     /// End the service, when it is idle. Answered with `Reply<()>`.
     Quit,
 }
@@ -240,6 +251,48 @@ pub struct Summary {
     pub command: Vec<String>,
     /// In seconds since 1970.
     pub asked: u64,
+    /// The other machine it was asked from, and who asked it there.
+    #[serde(default)]
+    pub from: Option<Origin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub machine: String,
+    pub names: Vec<String>,
+}
+
+/// What a machine can do for a job, now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub arch: String,
+    pub slots: usize,
+    /// Those that run, wait, or are being sent.
+    pub jobs: usize,
+    /// How many programs want each of its threads.
+    pub load: f32,
+    /// The job's environment was built there before.
+    pub has_environment: bool,
+    /// Why it can take no job at all.
+    pub problem: Option<String>,
+}
+
+impl Offer {
+    /// Of a machine that takes no jobs, for this reason.
+    pub fn none(problem: impl ToString) -> Self {
+        let problem = Some(problem.to_string());
+        Self { arch: String::new(), slots: 0, jobs: 0, load: 0.0, has_environment: false, problem }
+    }
+}
+
+/// Notice within a minute or so that the other machine is gone, also when nothing is said.
+pub fn keep_alive(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    sockopt::set_socket_keepalive(stream, true)?;
+    sockopt::set_tcp_keepidle(stream, Duration::from_secs(20))?;
+    sockopt::set_tcp_keepintvl(stream, Duration::from_secs(10))?;
+    sockopt::set_tcp_keepcnt(stream, 4)?;
+    Ok(())
 }
 
 #[cfg(test)]

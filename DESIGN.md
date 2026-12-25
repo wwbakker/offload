@@ -141,33 +141,44 @@ Its config is its own, in `~/.config/offload/machine.toml`:
 
 ```toml
 slots  = 4                       # how many jobs at once; without it, a quarter of the processor's threads
-shared = true                    # false: only for jobs started on this machine
-allow  = ["you@example.com"]     # who else may use it, besides its owner
+shared = true                    # take jobs of other machines; without it, only those started here
+allow  = ["you@example.com"]     # who else may give it jobs, besides its owner: a login name, or a tag
+use    = ["build-server"]        # machines to give jobs to that are not your own
 ```
 
 ### Finding them
 
-`offload` reads the machines that are online from Tailscale, and asks each one on a fixed port what it offers.
-One that does not answer takes no jobs. There is no list of machines to keep.
+`offload` reads the machines that are online from Tailscale, and asks each one on port 7664 what it offers. One that
+does not answer takes no jobs. There is no list of machines to keep. `offload machines` shows what they say.
+
+Only **your own** machines are given work by themselves: a job has your source, and anybody who shares a machine with
+you could offer to run it. Another one has to be named, with `--on` or under `use`.
 
 Tailscale is optional: without it, there is this machine. A job here goes through the same service, in the same
-container, and counts for the same slots, so a caller need not know where a job runs.
+container, and counts for the same slots, so a caller need not know where a job runs. A machine with `slots = 0`
+gives work and takes none.
 
 ### Who may use them
 
 The service listens on a local socket and, when `shared`, on the machine's Tailscale address. It never
-listens on another network. It asks Tailscale who a caller is, and lets in the devices of the machine's own
-owner. A machine with a tag has no owner in Tailscale, so it lets in nobody until `allow` says who.
+listens on another network. Before it reads anything it asks Tailscale who calls, and lets in the devices of the
+machine's own owner. A machine with a tag has no owner in Tailscale, so it lets in nobody until `allow` says who.
 
-A caller can start, follow and stop its own jobs. It gets no shell and no access to Docker. A container is not
-privileged and nothing of the machine is mounted in it.
+The owner of a machine sees and stops all its jobs, from any of their devices. Somebody else only their own, and is
+not told that there are others. Nobody gets a shell or access to Podman. A container is not privileged and nothing of
+the machine is mounted in it.
 
 ### Choosing one
 
-1. Keep the machines that fit: online, letting this caller in, and of the architecture that was asked for.
-2. Of those with a free slot, take the least busy, by free slots and load. Prefer one that has the
-   environment built already.
+1. Keep the machines that fit: they answer, can run containers, have slots, and are of the architecture that the
+   project asks for, if it does. **Without `arch`, a job can run on another one than the last time.**
+2. Of those with a free slot, prefer in this order: one that is not overloaded by other work, one that had the
+   environment before, the least busy, and this one.
 3. When none has a free slot, join the shortest queue. A machine starts its queue oldest first.
+4. When none fits, it is run here, which says what is wrong or can do it after all: Podman can run another
+   architecture, slowly.
+
+Two jobs that are given at the very same moment can choose the same slot. One of them then waits.
 
 A job stays with the machine it was given to. When that machine is lost, the job has failed, and says so.
 
@@ -222,8 +233,8 @@ Linux machine: 32 ms to start and about 39 MB for an idle service, which is good
 
 ## Built so far
 
-On Linux and macOS, on the machine you are at: `run`, `list`, `logs`, `stop` and `serve`, with slots and a queue. No other machine is found
-yet: `machines` and `--on` are not there, and of `machine.toml` only `slots` is read.
+All of the above, for Linux and macOS. Machines finding each other was tried with two services on one Linux machine and
+a Tailscale that was pretended, and asking what machines offer on a real network.
 
 Tried with the unit tests of a project of 1,600 files (3,436 tests), on one Linux machine of 16 threads with
 rootless Podman:
@@ -248,7 +259,8 @@ Not tried yet:
 
 - A job on another machine, with its environment there already, is faster than running it here, also with several
   at once.
-- The service can tell who calls through Tailscale on Linux and on macOS.
+- A job between two real machines, and what sending its files takes.
+- The service can tell who calls through Tailscale on macOS.
 - Installing the service on macOS. On Linux it is.
 - Stopping a build on macOS. It is tried on Linux with Podman as a service, which is how macOS has it.
 - A job goes on when the network drops, as it does now when its caller is killed.

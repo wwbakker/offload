@@ -3,6 +3,7 @@
 //! A caller (`run`, `follow`, `list`) and the service (`service`, `job`) are one program that talks to
 //! itself (`wire`): the caller says what the job is, and the service runs it.
 
+mod choose;
 mod cli;
 mod client;
 mod config;
@@ -15,6 +16,9 @@ mod job;
 mod journal;
 mod keep;
 mod list;
+mod machine;
+mod machines;
+mod network;
 mod places;
 mod project;
 mod queue;
@@ -23,6 +27,7 @@ mod runtime;
 mod service;
 mod stopping;
 mod store;
+mod tailnet;
 mod turn;
 mod wire;
 
@@ -39,9 +44,15 @@ fn main() -> ExitCode {
     let places = Places::usual();
     let ended = match cli::Cli::parse().command {
         Command::Run(asked) => run::run(&places, &asked),
-        Command::List => list::list(&places).map(|()| 0),
-        Command::Logs { job } => follow::logs(&places, &job),
-        Command::Stop { job } => client::stop(&places, &job).map(|()| 0),
+        Command::List { on } => list::list(&places, on.as_deref()).map(|()| 0),
+        Command::Logs { job, on } => follow::logs(&places, on.as_deref(), &job),
+        Command::Stop { job, on } => machines::that_has(&places, on.as_deref(), &job)
+            .and_then(|machine| client::stop(&places, &machine, &job))
+            .map(|()| 0),
+        Command::Machines => {
+            machines::show(&places);
+            Ok(0)
+        }
         Command::Serve { install: true, .. } => install::install(&places).map(|()| 0),
         Command::Serve { uninstall: true, .. } => install::uninstall(&places).map(|()| 0),
         Command::Serve { .. } => service::serve(places).map(|()| 0),

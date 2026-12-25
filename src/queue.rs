@@ -39,8 +39,13 @@ impl Queue {
         self.waiting.iter()
     }
 
+    /// How many there are, running or not.
+    pub fn len(&self) -> usize {
+        self.waiting.len() + self.running.len()
+    }
+
     pub fn is_idle(&self) -> bool {
-        self.waiting.is_empty() && self.running.is_empty()
+        self.len() == 0
     }
 }
 

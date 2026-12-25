@@ -15,21 +15,22 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Deserialize;
-
 use crate::{
     config::is_inside,
     failure::{Doing, Failure, Result},
     job::{self, Folders, Job, Surroundings},
     journal::Journal,
-    keep,
+    keep, machine,
+    machine::MachineConfig,
+    network,
     places::Places,
     queue::Queue,
     runtime::Runtime,
     store::Store,
+    turn,
     wire::{
-        self, Content, Entry, Event, Gone, Hello, Kind, Known, Listed, Outcome, PROTOCOL, Reply, Request,
-        Spec, Submitting, Summary, Welcome,
+        self, Content, Entry, Event, Gone, Hello, Kind, Known, Listed, Offer, Origin, Outcome, PROTOCOL,
+        Reply, Request, Spec, Submitting, Summary, Welcome,
     },
 };
 
@@ -44,11 +45,34 @@ const ROUNDS: usize = 5;
 /// What the folders are called that files come in to.
 const INCOMING: &str = "incoming-";
 
-/// `machine.toml`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MachineConfig {
-    slots: Option<usize>,
+/// Who asks something of this machine.
+pub enum Caller {
+    /// The service's own user, on this machine.
+    Here,
+    Elsewhere {
+        machine: String,
+        names: Vec<String>,
+        is_owner: bool,
+    },
+}
+
+impl Caller {
+    /// The owner of the machine may do with all jobs what they like, and others with their own.
+    fn may_have(&self, job: &Summary) -> bool {
+        match self {
+            Self::Here | Self::Elsewhere { is_owner: true, .. } => true,
+            Self::Elsewhere { names, .. } => job.from.as_ref().is_some_and(|from| from.names == *names),
+        }
+    }
+
+    fn from(&self) -> Option<Origin> {
+        match self {
+            Self::Here => None,
+            Self::Elsewhere { machine, names, .. } => {
+                Some(Origin { machine: machine.clone(), names: names.clone() })
+            }
+        }
+    }
 }
 
 struct State {
@@ -58,12 +82,14 @@ struct State {
     specs: HashMap<String, Spec>,
     /// How many each waiting job was told go before it.
     told: HashMap<String, usize>,
+    /// How many jobs are being sent, and are not in the queue yet.
+    arriving: usize,
     /// The service is ending: it takes nothing more.
     closing: bool,
 }
 
-struct Service {
-    places: Places,
+pub struct Service {
+    pub places: Places,
     store: Store,
     build: String,
     state: Mutex<State>,
@@ -107,6 +133,7 @@ pub fn serve(places: Places) -> Result<()> {
         jobs: BTreeMap::new(),
         specs: HashMap::new(),
         told: HashMap::new(),
+        arriving: 0,
         closing: false,
     };
     let service = Arc::new(Service { store, build: build_id(), state: Mutex::new(state), places });
@@ -125,6 +152,8 @@ pub fn serve(places: Places) -> Result<()> {
     ctrlc::set_handler(move || ending.close())
         .map_err(|error| Failure::Runtime { doing: "listening for signals", said: error.to_string() })?;
     eprintln!("offload: serving with {} slots", service.slots());
+    let shared = service.clone();
+    thread::spawn(move || network::listen(&shared));
     for connection in listener.incoming() {
         match connection.and_then(|stream| Ok((stream.try_clone()?, stream))) {
             Ok((input, output)) => {
@@ -133,7 +162,7 @@ pub fn serve(places: Places) -> Result<()> {
                     let mut input = BufReader::new(input);
                     let mut output = BufWriter::new(output);
                     // A caller that is gone is no problem of the service: its job goes on.
-                    let _ = service.answer(&mut input, &mut output);
+                    let _ = service.answer(&Caller::Here, &mut input, &mut output);
                 });
             }
             Err(error) => {
@@ -145,6 +174,28 @@ pub fn serve(places: Places) -> Result<()> {
     Ok(())
 }
 
+impl State {
+    fn is_idle(&self) -> bool {
+        self.queue.is_idle() && self.arriving == 0
+    }
+}
+
+/// Counts a job for as long as it is being sent.
+struct Arriving<'a>(&'a Service);
+
+impl<'a> Arriving<'a> {
+    fn new(service: &'a Service) -> Self {
+        service.state().arriving += 1;
+        Self(service)
+    }
+}
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.0.state().arriving -= 1;
+    }
+}
+
 impl Service {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -154,19 +205,8 @@ impl Service {
         Folders { all: self.places.jobs().join(id) }
     }
 
-    /// Read again each time, so that it can be changed while jobs run.
     fn slots(&self) -> usize {
-        let path = self.places.machine_config();
-        let config = match fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
-                eprintln!("{} is not used: {error}", path.display());
-                MachineConfig::default()
-            }),
-            Err(_) => MachineConfig::default(),
-        };
-        // Heavy work has several threads itself.
-        let usual = || thread::available_parallelism().map_or(1, |threads| threads.get().div_ceil(4));
-        config.slots.unwrap_or_else(usual).max(1)
+        MachineConfig::read(&self.places).slots()
     }
 
     /// Know the jobs of the service before this one. Those that had not ended are lost.
@@ -203,18 +243,26 @@ impl Service {
         Ok(())
     }
 
-    fn answer(self: &Arc<Self>, input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    pub fn answer(
+        self: &Arc<Self>,
+        caller: &Caller,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
         let hello: Hello = wire::receive(input)?;
-        let idle = self.state().queue.is_idle();
-        wire::send(output, &Welcome { protocol: PROTOCOL, build: self.build.clone(), idle })?;
+        let idle = self.state().is_idle();
+        wire::send(
+            output,
+            &Welcome { protocol: PROTOCOL, build: self.build.clone(), idle, turned_away: None },
+        )?;
         if hello.protocol != PROTOCOL {
             return Ok(());
         }
         // A caller may only have wanted to know whether there is a service.
         let Ok(request) = wire::receive(input) else { return Ok(()) };
         match request {
-            Request::Submit(spec) => self.submit(*spec, input, output),
-            Request::Follow { id } => match self.job(&id) {
+            Request::Submit(spec) => self.submit(caller, *spec, input, output),
+            Request::Follow { id } => match self.job(caller, &id) {
                 Ok(job) => {
                     wire::send(output, &Reply::Ok(job.summary.clone()))?;
                     job.journal.follow(output)
@@ -222,17 +270,25 @@ impl Service {
                 Err(problem) => wire::send(output, &Reply::<Summary>::Err(problem)),
             },
             Request::Stop { id } => {
-                let stopped = self.job(&id).map(|job| self.stop(&job));
+                let stopped = self.job(caller, &id).map(|job| self.stop(&job));
                 wire::send(output, &stopped)
             }
             Request::List => {
-                let listed: Vec<Listed> = self.state().jobs.values().map(|job| job.listed()).collect();
+                let listed: Vec<Listed> = {
+                    let state = self.state();
+                    let theirs = state.jobs.values().filter(|job| caller.may_have(&job.summary));
+                    theirs.map(|job| job.listed()).collect()
+                };
                 wire::send(output, &Reply::Ok(listed))
+            }
+            Request::Offer { environment } => wire::send(output, &Reply::Ok(self.offer(&environment))),
+            Request::Quit if !matches!(caller, Caller::Here) => {
+                wire::send(output, &Reply::<()>::Err("that is for the machine itself".into()))
             }
             Request::Quit => {
                 let may = {
                     let mut state = self.state();
-                    state.closing |= state.queue.is_idle();
+                    state.closing |= state.is_idle();
                     state.closing
                 };
                 if may {
@@ -244,26 +300,47 @@ impl Service {
         }
     }
 
-    fn job(&self, id: &str) -> Reply<Arc<Job>> {
-        self.state().jobs.get(id).cloned().ok_or_else(|| format!("there is no job {id}"))
+    /// Somebody else's job is not said to be there.
+    fn job(&self, caller: &Caller, id: &str) -> Reply<Arc<Job>> {
+        let job = self.state().jobs.get(id).cloned();
+        job.filter(|job| caller.may_have(&job.summary)).ok_or_else(|| format!("there is no job {id}"))
+    }
+
+    fn offer(&self, environment: &str) -> Offer {
+        let jobs = {
+            let state = self.state();
+            state.queue.len() + state.arriving
+        };
+        Offer {
+            arch: machine::arch().into(),
+            slots: self.slots(),
+            jobs,
+            load: machine::load(),
+            has_environment: turn::was_built(&self.places.turns(), environment),
+            problem: Runtime::find().err().map(|failure| failure.to_string()),
+        }
     }
 
     fn submit(
         self: &Arc<Self>,
+        caller: &Caller,
         mut spec: Spec,
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> io::Result<()> {
-        if let Some(problem) = problem_of(&spec) {
+        let problem = problem_of(&spec)
+            .or_else(|| (self.slots() == 0).then(|| "this machine takes no jobs: its slots are 0".into()));
+        if let Some(problem) = problem {
             return wire::send(output, &Submitting::Refused(problem));
         }
+        let arriving = Arriving::new(self);
         // What is only for this job is not kept with the rest, so it has a place of its own until then.
         let secrets = tempfile::Builder::new().prefix(INCOMING).tempdir_in(&self.places.state)?;
         let own = Store::at(secrets.path().to_owned())?;
         if !self.receive_files(&mut spec, &own, input, output)? {
             return wire::send(output, &Submitting::Refused("its files keep changing: try again".into()));
         }
-        match self.accept(&spec, &own) {
+        match self.accept(caller, &spec, &own) {
             Ok(job) => {
                 let known = wire::send(output, &Submitting::Accepted { id: job.summary.id.clone() })
                     .and_then(|()| wire::receive(input));
@@ -271,6 +348,7 @@ impl Service {
                     Ok(Known) => self.enter_queue(&job, spec),
                     Err(_) => self.end_unstarted(&job, Outcome::Stopped),
                 }
+                drop(arriving);
                 job.journal.follow(output)
             }
             Err(problem) => wire::send(output, &Submitting::Refused(problem)),
@@ -323,10 +401,10 @@ impl Service {
     }
 
     /// Have a job of its own for what was asked. It is not in the queue yet.
-    fn accept(&self, spec: &Spec, own: &Store) -> Reply<Arc<Job>> {
+    fn accept(&self, caller: &Caller, spec: &Spec, own: &Store) -> Reply<Arc<Job>> {
         let (id, folders) =
             self.new_folder().map_err(|error| format!("there is no place for it: {error}"))?;
-        let made = self.lay_out(spec, &id, &folders, own);
+        let made = self.lay_out(spec, &id, &folders, own, caller.from());
         let job = match made {
             Ok(job) => Arc::new(job),
             Err(error) => {
@@ -381,7 +459,14 @@ impl Service {
         }
     }
 
-    fn lay_out(&self, spec: &Spec, id: &str, folders: &Folders, own: &Store) -> io::Result<Job> {
+    fn lay_out(
+        &self,
+        spec: &Spec,
+        id: &str,
+        folders: &Folders,
+        own: &Store,
+        from: Option<Origin>,
+    ) -> io::Result<Job> {
         let (included, source): (Vec<&Entry>, Vec<&Entry>) =
             spec.entries.iter().partition(|entry| entry.included);
         self.store.lay_out(&source, &folders.source())?;
@@ -392,6 +477,7 @@ impl Service {
             root: spec.root.clone(),
             command: spec.command.clone(),
             asked: now(),
+            from,
         };
         fs::write(folders.summary(), serde_json::to_vec(&summary)?)?;
         Ok(Job::new(summary, Journal::create(folders.journal())?))
@@ -422,8 +508,7 @@ impl Service {
 
     fn run(self: &Arc<Self>, job: &Job, spec: &Spec) {
         let folders = self.folders(&job.summary.id);
-        let around =
-            Surroundings { turns: &self.places.cache.join("turns"), uses: &|image| self.used(image) };
+        let around = Surroundings { turns: &self.places.turns(), uses: &|image| self.used(image) };
         // Whatever goes wrong in one job, its slot is given up and who follows it is told.
         let outcome = catch_unwind(AssertUnwindSafe(|| job::run(job, spec, &folders, &around)))
             .unwrap_or_else(|_| Outcome::Failed { said: "offload itself failed: its log says where".into() });

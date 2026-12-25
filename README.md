@@ -1,12 +1,14 @@
 # offload
 
-Run a command in a container, with the files of the project you are in, as if it ran here. Later: on whichever
-of your machines has room.
+Run a command in a container, with the files of the project you are in, as if it ran here, on whichever of your
+machines has room.
 
 ```sh
 offload run -- npm test
 offload run --out coverage/ -- npm test
 offload run --image docker.io/library/node:24 -- node --version
+offload run --on desk -- npm test
+offload machines        # which there are, and how busy
 offload list
 offload logs <job>      # also after the terminal it ran in is gone
 offload stop <job>
@@ -14,9 +16,25 @@ offload serve --install # have the service run from login on, instead of from th
 ```
 
 Say what your project runs in with an `offload.Dockerfile`, or an image and a setup command in `offload.toml`.
-[DESIGN.md](DESIGN.md) says how, which files a job gets, and what is built so far: running on this machine.
+[DESIGN.md](DESIGN.md) says how, which files a job gets, and what is built so far.
 
 At most a few jobs run at once, and the others wait. `slots = 4` in `~/.config/offload/machine.toml` says how many.
+
+## Several machines
+
+They find each other through [Tailscale](https://tailscale.com). On a machine that takes jobs of your others, put this in
+`~/.config/offload/machine.toml`, and have the service run from login on:
+
+```toml
+shared = true
+```
+
+```sh
+offload serve --install
+```
+
+Nothing is needed on a machine that only gives jobs. A project whose results depend on the processor says so in
+`offload.toml`, with `arch = "amd64"` or `arch = "arm64"`.
 
 ## Build
 

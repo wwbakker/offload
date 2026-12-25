@@ -12,12 +12,13 @@ use std::{
 
 use crate::{
     cli::RunArgs,
-    client::{self, Link, talking},
+    client::{self, Link, Machine, talking},
     config::{Asked, Environment, Setup, is_inside},
     dockerfile,
     failure::{Doing, Failure, Result},
     files::{self, Selection},
     follow::{self, Followed, INTERRUPTED, NOBODY_READS, say},
+    machines,
     places::Places,
     project::{self, Project},
     store,
@@ -40,31 +41,38 @@ pub fn run(places: &Places, args: &RunArgs) -> Result<u8> {
     let spec = describe(args, project, &chosen)?;
 
     let accepted = stop_on_interrupt(places)?;
-    let mut link = client::reach(places)?;
+    let machine = machines::pick(places, args.on.as_deref(), &spec)?;
+    if machine != Machine::Here {
+        say(&format!("on {}", machine.name()));
+    }
+    let mut link = client::reach(places, &machine)?;
     let id = submit(&mut link, spec, &root)?;
-    *accepted.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
+    *accepted.lock().unwrap_or_else(PoisonError::into_inner) = Some((machine.clone(), id.clone()));
     // Only now can a Ctrl-C stop it, so only now may it run.
     wire::send(&mut link.output, &Known).doing(talking)?;
     match follow::follow(&mut link.input, &id, &root)? {
         Followed::Ended(outcome) => Ok(follow::code_of(outcome)),
         Followed::NobodyReads => {
-            client::stop(places, &id)?;
+            client::stop(places, &machine, &id)?;
             Ok(NOBODY_READS)
         }
     }
 }
 
+/// The job that was taken, and by which machine, once one has.
+type Accepted = Arc<Mutex<Option<(Machine, String)>>>;
+
 /// On Ctrl-C, stop the job that is named in the answer. The service then says that it ended. Before there is
 /// one, only this program is there to end.
-fn stop_on_interrupt(places: &Places) -> Result<Arc<Mutex<Option<String>>>> {
-    let accepted = Arc::new(Mutex::new(None::<String>));
+fn stop_on_interrupt(places: &Places) -> Result<Accepted> {
+    let accepted = Arc::new(Mutex::new(None::<(Machine, String)>));
     let (places, job) = (places.clone(), accepted.clone());
     ctrlc::set_handler(move || {
         let accepted = job.lock().unwrap_or_else(PoisonError::into_inner);
         // Still locked, so that the job is not said to be known on the way out.
-        let Some(id) = accepted.clone() else { process::exit(INTERRUPTED.into()) };
+        let Some((machine, id)) = accepted.clone() else { process::exit(INTERRUPTED.into()) };
         drop(accepted);
-        if let Err(failure) = client::stop(&places, &id) {
+        if let Err(failure) = client::stop(&places, &machine, &id) {
             say(&format!("the job {id} could not be stopped: {failure}"));
             process::exit(INTERRUPTED.into());
         }

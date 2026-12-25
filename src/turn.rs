@@ -3,7 +3,6 @@
 
 use std::{
     fs::{self, File, TryLockError},
-    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -22,12 +21,21 @@ pub struct Turn {
     _lock: File,
 }
 
+/// What an environment is called, on every machine.
+pub fn name_of(dockerfile: &str) -> String {
+    blake3::hash(dockerfile.as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// Whether an environment had its turn before, so that most of it is probably there.
+pub fn was_built(folder: &Path, name: &str) -> bool {
+    // It names a file here, and a caller said it.
+    name.bytes().all(|byte| byte.is_ascii_hexdigit()) && folder.join(name).is_file()
+}
+
 /// Wait for the turn to build what `dockerfile` says. It is the text that counts, so that two checkouts of
 /// one project wait for each other.
 pub fn wait(folder: &Path, dockerfile: &str, stopping: &Stopping, say: impl Fn(&str)) -> Result<Turn> {
-    let mut hasher = DefaultHasher::new();
-    dockerfile.hash(&mut hasher);
-    let path = folder.join(format!("{:016x}", hasher.finish()));
+    let path = folder.join(name_of(dockerfile));
     let locking = || format!("{} could not be locked", path.display());
     let lock = fs::create_dir_all(folder).and_then(|()| File::create(&path)).doing(locking)?;
     let since = Instant::now();

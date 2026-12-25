@@ -52,6 +52,11 @@ impl Places {
         self.state.join("jobs")
     }
 
+    /// Where builds wait for each other.
+    pub fn turns(&self) -> PathBuf {
+        self.cache.join("turns")
+    }
+
     pub fn machine_config(&self) -> PathBuf {
         self.config.join("machine.toml")
     }

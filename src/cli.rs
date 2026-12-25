@@ -15,12 +15,28 @@ pub struct Cli {
 pub enum Command {
     /// Run a command in a container, with this project's files. Its exit code is the command's own.
     Run(RunArgs),
-    /// The jobs of this machine: what waits, what runs, and what ended in the last day
-    List,
+    /// The jobs: what waits, what runs, and what ended in the last day
+    List {
+        /// Only those on this machine: its name in Tailscale, or here
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+    },
     /// What a job said, from its start, and what it goes on to say. Ends as `run` would have, results included.
-    Logs { job: String },
+    Logs {
+        job: String,
+        /// The machine it is on, when it is not one of yours
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+    },
     /// Stop a job. A second time does not wait for it to end by itself.
-    Stop { job: String },
+    Stop {
+        job: String,
+        /// The machine it is on, when it is not one of yours
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+    },
+    /// The machines that can be given work, and how busy they are
+    Machines,
     /// Be the service that runs the jobs. It is started by itself when a job needs it.
     Serve {
         /// Have it run from login on, instead of being it now
@@ -34,6 +50,10 @@ pub enum Command {
 
 #[derive(Args)]
 pub struct RunArgs {
+    /// The machine to run on, instead of the best one: its name in Tailscale, or here
+    #[arg(long, value_name = "MACHINE")]
+    pub on: Option<String>,
+
     /// The image to run in, instead of what the project says
     #[arg(long, conflicts_with = "dockerfile")]
     pub image: Option<String>,
