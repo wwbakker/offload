@@ -1,0 +1,12 @@
+namespace offload
+
+test "columns line up" {
+    let rows: Vec<Vec<str>> = [["a", "running", "x"], ["abc", "y", "z"], ["b", "does not answer"]]
+    assert table(rows) == ["a    running  x", "abc  y        z", "b    does not answer"]
+    assert table([["é", "x"], ["ab", "y"]]) == ["é   x", "ab  y"]
+    assert age(59) == "59s" && age(61) == "1m" && age(7300) == "2h"
+}
+
+test "a long command is cut between two characters" {
+    assert first_of("aé→b", 3) == "aé→" && first_of("ab", 3) == "ab"
+}

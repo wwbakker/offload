@@ -1,0 +1,629 @@
+namespace offload
+
+// The service of one machine: it takes jobs, runs as many at once as it has slots, and tells how they go.
+
+/// What a job said is kept so long after its end. In seconds.
+const KEEP_JOBS: u64 = 86_400
+/// The most the environments may take together, in bytes, each counted whole.
+const MOST_ENVIRONMENTS: u64 = 32_212_254_720
+/// How long jobs have to end when the service does.
+const LAST_WAIT_NS: u64 = 15_000_000_000
+/// How often the files of a job are asked for, when they keep changing.
+pub const ROUNDS: u64 = 5
+/// What the folders are called that files come in to.
+const INCOMING: str = "incoming-"
+/// What a job's name is made of: short enough to type, and hard to misread.
+const LETTERS: str = "abcdefghijkmnpqrstuvwxyz23456789"
+
+/// Who asks something of this machine.
+pub enum Caller {
+    /// The service's own user, on this machine.
+    Own
+    Elsewhere { machine: str, names: Vec<str>, is_owner: bool }
+}
+
+/// The owner of the machine may do with all jobs what they like, and others with their own.
+pub fn Caller.may_have(caller: Caller, job: Summary) -> bool {
+    match caller {
+        .Own => true
+        .Elsewhere { names, is_owner, .. } => is_owner || (job.from is .Some(from) && from.names == names)
+    }
+}
+
+priv fn Caller.origin(caller: Caller) -> Option<Origin> {
+    match caller {
+        .Own => .None
+        .Elsewhere { machine, names, .. } => .Some(Origin { machine: machine.clone(), names: names.clone() })
+    }
+}
+
+pub struct State {
+    queue: Queue = Queue {}
+    jobs: Vec<Job> = []
+    /// How many jobs are being sent, and are not in the queue yet.
+    arriving: u64 = 0
+    /// When a job last ended, by the clock that only goes on.
+    last_end: Option<u64> = .None
+    /// The service is ending: it takes nothing more.
+    is_closing: bool = false
+}
+
+priv fn State.is_idle(state: State) -> bool { state.queue.is_idle() && state.arriving == 0 }
+
+priv fn State.place_of(state: State, id: str) -> Option<u64> { state.jobs.find_index { job => job.summary.id == id } }
+
+/// Those that answer callers and run jobs. Each is waited for once it has ended.
+pub linear struct Crew { threads: Vec<std.sys.Thread<()>> }
+
+/// One is shared by all threads of the service, each with a handle of its own.
+pub linear struct Service {
+    here: Here
+    store: Store
+    /// Which program this is.
+    build: str
+    state: Shared<Mutex<State>>
+    journals: Shared<Mutex<Journals>>
+    crew: Shared<Mutex<Crew>>
+}
+
+pub fn Service.new(here: Here) -> Service needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let store = Store.in_folder(here.places.files())?
+    let journals = Journals.new()?
+    Service {
+        here: here.clone(),
+        store,
+        build: build_id(),
+        state: Shared.new_mutex(State {}),
+        journals: move journals,
+        crew: Shared.new_mutex(Crew { threads: [] }),
+    }
+}
+
+pub fn Service.share(service: Service) -> Service {
+    Service {
+        here: service.here.clone(),
+        store: service.store.clone(),
+        build: service.build.clone(),
+        state: service.state.share(),
+        journals: service.journals.share(),
+        crew: service.crew.share(),
+    }
+}
+
+pub fn Service.release(move service: Service) {
+    let Service { state, journals, crew, .. } = move service
+    Shared.release_mutex(move state)
+    release_journals(move journals)
+    // Only before the first of them was started: after that a service ends with its program, in `close`. The last to go
+    // could be one of these threads, which cannot wait for itself.
+    Shared.release_mutex_with(move crew, { move crew =>
+        let Crew { threads } = move crew
+        threads.drain_with { move thread => std.sys.Thread.join(move thread) }
+    })
+}
+
+/// Which program this is.
+pub fn build_id() -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = try std.sys.Process.self_path()
+    if path is .Ok(path) { build_of(path) } else { "unknown" }
+}
+
+pub fn build_of(program: str) -> str needs { std.sys.Fs } {
+    let hash = try hash_of(program)
+    if hash is .Ok(hash) { hash[0..16].clone() } else { "unknown" }
+}
+
+/// Work for a thread of its own.
+pub linear struct Work<T> { service: Service, what: T }
+
+/// Have it done apart from this. `work` lets go of its service at the end. Answers what could not be handed out.
+pub fn Service.hand_out<T: std.Portable + ?Discard>(service: Service, move what: T, work: (move Work<T>) -> ()) -> Option<T>
+    needs { std.sys.Threads, std.sys.Stdio }
+{
+    match move std.sys.Thread.spawn(Work<T> { service: service.share(), what: move what }, work) {
+        .Ok(thread) => {
+            Shared.with_mutex(service.crew, { mut crew =>
+                let i: u64 = 0
+                while i < crew.threads.len() {
+                    if crew.threads[i].is_finished() {
+                        if crew.threads.try_remove(i) is .Some(ended) { std.sys.Thread.join(move ended) }
+                    } else { i += 1 }
+                }
+                crew.threads.push(move thread)
+            })
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let Work { service: unused, what } = move arg
+            unused.release()
+            std.sys.Stdio.eprintln("offload: no thread could be started: ${error.kind}")
+            .Some(move what)
+        }
+    }
+}
+
+pub fn Service.folders(service: Service, id: str) -> Folders { Folders { all: at(service.here.places.jobs(), id) } }
+
+/// How often a job was asked to end.
+pub fn Service.stops_of(service: Service, id: str) -> u64 {
+    Shared.with_mutex(service.state, { mut state => if state.place_of(id) is .Some(i) { state.jobs[i].stops } else { 0 } })
+}
+
+pub fn Service.set_phase(service: Service, id: str, phase: Phase) {
+    Shared.with_mutex(service.state, { mut state =>
+        if state.place_of(id) is .Some(i) { state.jobs[i].stands = .Now(phase) }
+    })
+}
+
+/// Keep what a job says.
+pub fn Service.hear(service: Service, id: str, kind: Kind, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    let written = try write_journal(service.journals, service.folders(id).journal(), kind, bytes)
+    if written is .Err(error) { std.sys.Stdio.eprintln("$id: output is lost: $error") }
+}
+
+/// The last thing that happens to a job.
+priv fn Service.end(service: Service, id: str, outcome: Outcome) needs { std.sys.Fs, std.sys.Stdio } {
+    let journal = service.folders(id).journal()
+    Shared.with_mutex(service.state, { mut state =>
+        let .Some(i) = state.place_of(id) else { return }
+        if state.jobs[i].has_ended() { return }
+        // Written before it is known to have ended, so that a service that ends then has said it.
+        let written = try write_event(service.journals, journal, .Ended(outcome.clone()))
+        if written is .Err(error) { std.sys.Stdio.eprintln("$id: its end could not be written: $error") }
+        state.jobs[i].stands = .Over(outcome.clone())
+    })
+    close_journal(service.journals, journal)
+}
+
+/// End a job that is not in the queue, or not any more, and never ran.
+priv fn Service.end_unstarted(service: Service, id: str, outcome: Outcome) needs { std.sys.Fs, std.sys.Stdio } {
+    service.folders(id).remove_files()
+    service.end(id, outcome)
+}
+
+/// Know the jobs of the service before this one. Those that had not ended are lost.
+pub fn Service.take_over(service: Service) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let state = service.here.places.state
+    // Files that were only for a job, and were still coming in.
+    for name in names_in(state) { if name.starts_with(INCOMING) { let _ = try std.sys.Fs.remove_tree(at(state, name)) } }
+    for id in names_in(service.here.places.jobs()) {
+        let problem: Option<str> = try { service.take_over_job(id)?; .None } catch {
+            std.sys.IoError { kind, .. } => .Some("$kind")
+            unheard => .Some("$unheard")
+        }
+        if problem is .Some(problem) {
+            let folder = service.folders(id).all
+            std.sys.Stdio.eprintln("$folder is not known any more: $problem")
+            let _ = try std.sys.Fs.remove_tree(folder)
+        }
+    }
+}
+
+priv fn Service.take_over_job(service: Service, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Unheard } {
+    let folders = service.folders(id)
+    let summary = read_message<Summary>(std.sys.Fs.read(folders.summary())?)?
+    if summary.id != id { fail Unheard.Invalid("it is of another job") }
+    let (last, whole) = last_event(folders.journal())?
+    // What comes after half a frame would not be understood.
+    cut_off(folders.journal(), whole)?
+    open_journal(service.journals, folders.journal())?
+    let job = Job { summary }
+    if last is .Some(.Ended(outcome)) { job.stands = .Over(outcome.clone()) }
+    let is_lost = !job.has_ended()
+    Shared.with_mutex(service.state, { mut state => state.jobs.push(job.clone()) })
+    if is_lost {
+        let runtime = try Runtime.find(service.here)
+        if runtime is .Ok(runtime) { runtime.remove_container(container_name(id)) }
+        service.end_unstarted(id, .Lost)
+    } else {
+        close_journal(service.journals, folders.journal())
+    }
+}
+
+/// Hear what a caller wants, and do it.
+pub fn Service.answer(service: Service, caller: Caller, mut link: Link)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads } fails { Unheard }
+{
+    let hello = link.receive<Hello>()?
+    let idle = Shared.with_mutex(service.state, { mut state => state.is_idle() })
+    link.send(Welcome { protocol: PROTOCOL, build: service.build.clone(), idle, turned_away: .None })?
+    if hello.protocol != PROTOCOL { return }
+    // A caller may only have wanted to know whether there is a service.
+    let asked = try link.receive<Request>()
+    let .Ok(request) = move asked else { return }
+    match move request {
+        .Submit(spec) => service.submit(caller, move spec, mut link)?
+        .Follow(id) => {
+            match service.find(caller, id) {
+                .Ok(summary) => {
+                    link.send(Reply<Summary>.Ok(summary.clone()))?
+                    service.follow(id, mut link)?
+                }
+                .Err(why) => link.send(Reply<Summary>.Err(why.clone()))?
+            }
+        }
+        .Stop(id) => {
+            match service.find(caller, id) {
+                .Ok(_) => {
+                    service.stop(id)
+                    link.send(Reply<Nothing>.Ok(Nothing {}))?
+                }
+                .Err(why) => link.send(Reply<Nothing>.Err(why.clone()))?
+            }
+        }
+        .List => link.send(Reply<Vec<Listed>>.Ok(service.list(caller)))?
+        .Offer(environment) => link.send(Reply<Offer>.Ok(service.offer(environment)))?
+        .Quit => {
+            if !(caller is .Own) { link.send(Reply<Nothing>.Err("that is for the machine itself"))?; return }
+            let may = Shared.with_mutex(service.state, { mut state =>
+                if state.is_idle() { state.is_closing = true }
+                state.is_closing
+            })
+            if !may { link.send(Reply<Nothing>.Err("it has jobs"))?; return }
+            // The caller waits for this side to end, which it does when the service has.
+            link.send(Reply<Nothing>.Ok(Nothing {}))?
+            service.close(0)
+        }
+    }
+}
+
+/// Somebody else's job is not said to be there.
+priv fn Service.find(service: Service, caller: Caller, id: str) -> Reply<Summary> {
+    let found: Option<Summary> = Shared.with_mutex(service.state, { mut state =>
+        if state.place_of(id) is .Some(i) { .Some(state.jobs[i].summary.clone()) } else { .None }
+    })
+    if found is .Some(summary) { if caller.may_have(summary) { return .Ok(summary.clone()) } }
+    .Err("there is no job $id")
+}
+
+priv fn Service.follow(service: Service, id: str, mut link: Link) needs { std.sys.Fs, std.sys.Net } fails { Unheard } {
+    try { follow_journal(service.journals, service.folders(id).journal(), { bytes => link.send_frames(bytes)? })? } catch {
+        std.sys.IoError { kind, .. } => fail Unheard.Io(std.sys.io(kind, ""))
+        unheard => fail unheard
+    }
+}
+
+priv fn Service.list(service: Service, caller: Caller) -> Vec<Listed> {
+    let listed: Vec<Listed> = Shared.with_mutex(service.state, { mut state =>
+        [Listed { summary: job.summary.clone(), stands: job.stands.clone() } for job in state.jobs if caller.may_have(job.summary)]
+    })
+    listed.sort_by { a, b => a.summary.id.cmp(b.summary.id) }
+    listed
+}
+
+priv fn Service.offer(service: Service, environment: str) -> Offer needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (jobs, last_end) = Shared.with_mutex(service.state, { mut state => (state.queue.len() + state.arriving, state.last_end) })
+    let load = load_of(service.here)
+    let since: Option<u64> = if last_end is .Some(at) { .Some(std.sys.Clock.now().saturating_sub(at) / NS_PER_SECOND) } else { .None }
+    let runtime = try Runtime.find(service.here)
+    Offer {
+        arch: service.here.arch.clone(),
+        slots: slots_of(service.here),
+        jobs,
+        load,
+        is_overloaded: is_overloaded(load, jobs, since),
+        has_environment: was_built(service.here.places.turns(), environment),
+        problem: if runtime is .Err(failure) { .Some("$failure") } else { .None },
+    }
+}
+
+/// Why a job is not taken, whatever its files are. A caller is not believed on paths.
+pub fn problem_of(spec: Spec) -> Option<str> {
+    for entry in spec.entries { if !is_a_place(entry.path) { return .Some("${entry.path} is not inside the project") } }
+    for path in spec.out { if !is_a_place(path) { return .Some("$path is not inside the project") } }
+    if !is_inside(spec.inside) { return .Some("the command would run outside the project") }
+    if spec.command.is_empty() { .Some("there is no command") } else { .None }
+}
+
+/// A job that has its files here.
+priv struct Taken {
+    id: str
+    /// The caller knows it, and so what to stop.
+    is_known: bool
+}
+
+priv fn Service.submit(service: Service, caller: Caller, move spec: Spec, mut link: Link)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads } fails { Unheard }
+{
+    let problem = problem_of(spec)
+    if problem is .None && slots_of(service.here) == 0 { problem = .Some("this machine takes no jobs: its slots are 0") }
+    if problem is .Some(why) { return link.send(Submitting.Refused(why.clone()))? }
+    // Counted for as long as it is being sent, and from then on as one of the queue.
+    Shared.with_mutex(service.state, { mut state => state.arriving += 1 })
+    let taken = try service.take_in(caller, mut spec, mut link)
+    let enters = Shared.with_mutex(service.state, { mut state =>
+        state.arriving -= 1
+        let .Ok(.Some(taken)) = taken else { return false }
+        if !taken.is_known || state.is_closing { return false }
+        let .Some(i) = state.place_of(taken.id) else { return false }
+        state.jobs[i].spec = .Some(spec.clone())
+        state.queue.add(taken.id)
+        true
+    })
+    let .Some(taken) = taken? else { return }
+    if enters { service.advance() } else { service.end_unstarted(taken.id, if taken.is_known { .Lost } else { .Stopped }) }
+    service.follow(taken.id, mut link)?
+}
+
+/// Have the job here with all its files. Nothing when it was refused, and that was said.
+priv fn Service.take_in(service: Service, caller: Caller, mut spec: Spec, mut link: Link) -> Option<Taken>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Unheard }
+{
+    // What is only for this job is not kept with the rest, so it has a place of its own until then.
+    let secrets = at(service.here.places.state, "$INCOMING${random_name() catch { error => fail Unheard.Io(error) }}")
+    let own = Store.in_folder(secrets) catch { error => fail Unheard.Io(error) }
+    defer { let _ = try std.sys.Fs.remove_tree(secrets) }
+    if !service.receive_files(mut spec, own, mut link)? {
+        link.send(Submitting.Refused("its files keep changing: try again"))?
+        return .None
+    }
+    let accepted = service.accept(caller, spec, own)
+    let id = match accepted {
+        .Ok(id) => id.clone()
+        .Err(why) => {
+            link.send(Submitting.Refused(why.clone()))?
+            return .None
+        }
+    }
+    let known = try {
+        link.send(Submitting.Accepted(id.clone()))?
+        link.receive<Nothing>()?
+    }
+    .Some(Taken { id, is_known: known is .Ok(_) })
+}
+
+/// Ask for the files that are not here, until all are. A file that changed since it was listed is taken as it is now.
+/// Answers whether that came to an end.
+priv fn Service.receive_files(service: Service, mut spec: Spec, own: Store, mut link: Link) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { Unheard }
+{
+    for _ in 0..ROUNDS {
+        // The caller makes these up: a map that is not secure can be made slow with them.
+        let asked: std.SecureMap<str, ()> = std.SecureMap.new() catch { error => fail Unheard.Io(error) }
+        let places: Vec<u64> = []
+        for place in 0..spec.entries.len() {
+            let entry = spec.entries[place]
+            let .File(hash) = entry.content else { continue }
+            if asked.contains("${entry.included} $hash") { continue }
+            let is_here = (if entry.included { own } else { service.store }).has(hash) catch { error => fail Unheard.Io(error) }
+            if is_here { continue }
+            asked.insert("${entry.included} $hash", ())
+            places.push(place)
+        }
+        if places.is_empty() { return true }
+        link.send(Submitting.Need(places.clone()))?
+        let gone: std.Set<u64> = std.Set.new()
+        for place in places {
+            let received = receive_file(if spec.entries[place].included { own } else { service.store }, mut link)?
+            if received is .Some(hash) { spec.entries[place].content = .File(hash.clone()) } else { let _ = gone.insert(place) }
+        }
+        if !gone.is_empty() { spec.entries = [spec.entries[place].clone() for place in 0..spec.entries.len() if !gone.contains(place)] }
+    }
+    false
+}
+
+/// Keep the file that comes next. Answers its hash, or nothing when it is gone where it was.
+priv fn receive_file(store: Store, mut link: Link) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { Unheard } {
+    let adding = store.add() catch { error => fail Unheard.Io(error) }
+    let received = try receive_into(mut adding, mut link)
+    if !(received is .Ok(true)) {
+        adding.drop()
+        let _ = received?
+        return .None
+    }
+    .Some(store.keep(move adding) catch { error => fail Unheard.Io(error) })
+}
+
+priv fn receive_into(mut adding: Adding, mut link: Link) -> bool needs { std.sys.Fs, std.sys.Net } fails { Unheard } {
+    loop {
+        let .Some(frame) = link.next()? else { fail Unheard.Ended }
+        match frame.kind {
+            .Chunk => {
+                if frame.bytes.is_empty() { return true }
+                adding.write(frame.bytes) catch { error => fail Unheard.Io(error) }
+            }
+            .Message => {
+                let _ = read_message<Nothing>(frame.bytes)?
+                return false
+            }
+            _ => fail Unheard.Ended
+        }
+    }
+}
+
+/// Have a job of its own for what was asked, and answer its name. It is not in the queue yet.
+priv fn Service.accept(service: Service, caller: Caller, spec: Spec, own: Store) -> Reply<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let id = service.new_folder() catch { error => return .Err("there is no place for it: ${error.kind}") }
+    let folders = service.folders(id)
+    let made = try service.lay_out(caller, spec, id, folders, own)
+    if made is .Err(error) {
+        let _ = try std.sys.Fs.remove_tree(folders.all)
+        return .Err("its files could not be laid out: ${error.kind}")
+    }
+    let is_taken = Shared.with_mutex(service.state, { mut state =>
+        if state.is_closing { return false }
+        if made is .Ok(summary) { state.jobs.push(Job { summary: summary.clone() }) }
+        true
+    })
+    if is_taken { return .Ok(id) }
+    let _ = try std.sys.Fs.remove_tree(folders.all)
+    forget_journal(service.journals, folders.journal())
+    .Err("the service is ending")
+}
+
+priv fn Service.new_folder(service: Service) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    loop {
+        let bytes = std.sys.Random.bytes(5) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        let id = ""
+        for byte in bytes {
+            let i = (byte % 32).to_u64()
+            id.push(LETTERS[i..i + 1])
+        }
+        let made = try std.sys.Fs.create_dir(service.folders(id).all)
+        match made {
+            .Ok(_) => return id
+            .Err(error) => if !(error.kind is .Exists) { fail error.clone() }
+        }
+    }
+}
+
+priv fn Service.lay_out(service: Service, caller: Caller, spec: Spec, id: str, folders: Folders, own: Store) -> Summary
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    service.store.lay_out(spec.entries, false, folders.source())?
+    own.lay_out(spec.entries, true, folders.included())?
+    let summary = Summary {
+        id: id.clone(),
+        project: spec.project.clone(),
+        root: spec.root.clone(),
+        command: spec.command.clone(),
+        asked: now_seconds(),
+        from: caller.origin(),
+    }
+    write_text(folders.summary(), std.json.encode(summary))?
+    create_journal(service.journals, folders.journal())?
+    summary
+}
+
+/// Start what may start, and tell the others how many go before them.
+priv fn Service.advance(service: Service)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads }
+{
+    let slots = slots_of(service.here)
+    let starting: Vec<str> = Shared.with_mutex(service.state, { mut state =>
+        let starting: Vec<str> = []
+        if !state.is_closing { while state.queue.next(slots) is .Some(id) { starting.push(id.clone()) } }
+        for ahead in 0..state.queue.waiting.len() {
+            let id = state.queue.waiting[ahead]
+            let .Some(i) = state.place_of(id) else { continue }
+            if state.jobs[i].told == .Some(ahead) { continue }
+            state.jobs[i].told = .Some(ahead)
+            let _ = try write_event(service.journals, service.folders(id).journal(), .Waiting(ahead))
+        }
+        starting
+    })
+    for id in starting {
+        let refused = service.hand_out(id.clone(), { move work =>
+            let Work { service, what } = move work
+            service.run(what)
+            service.release()
+        })
+        if refused is .Some(_) {
+            service.end_unstarted(id, .Failed("the machine has no room for it"))
+            Shared.with_mutex(service.state, { mut state => state.queue.end(id) })
+        }
+    }
+}
+
+priv fn Service.run(service: Service, id: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads }
+{
+    let spec: Option<Spec> = Shared.with_mutex(service.state, { mut state =>
+        if state.place_of(id) is .Some(i) { state.jobs[i].spec.take() } else { .None }
+    })
+    let outcome: Outcome = if spec is .Some(spec) { run_job(service, id, spec) } else { .Lost }
+    service.end_unstarted(id, outcome)
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(service.state, { mut state =>
+        state.queue.end(id)
+        state.last_end = .Some(now)
+    })
+    service.advance()
+    service.clean()
+}
+
+/// Ask a job to end. Asked a second time, it is not waited for any more.
+priv fn Service.stop(service: Service, id: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads }
+{
+    let waited = Shared.with_mutex(service.state, { mut state =>
+        let waited = state.queue.leave(id)
+        if state.place_of(id) is .Some(i) {
+            state.jobs[i].stops += 1
+            if waited { state.jobs[i].spec = .None }
+        }
+        waited
+    })
+    if waited {
+        service.end_unstarted(id, .Stopped)
+        service.advance()
+    }
+}
+
+/// Remember that an environment was used now.
+pub fn Service.note_use(service: Service, image: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = service.here.places.environments()
+    let noted = try {
+        std.sys.Fs.make_dir_all(folder)?
+        write_text(at(folder, image.replace(":", "-")), "")?
+    }
+    if noted is .Err(error) { std.sys.Stdio.eprintln("the use of an environment was not noted: ${error.kind}") }
+}
+
+/// Throw away what is old, or too much.
+pub fn Service.clean(service: Service) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let ended: Vec<str> = Shared.with_mutex(service.state, { mut state =>
+        [job.summary.id.clone() for job in state.jobs if job.has_ended()]
+    })
+    let before = now_seconds().saturating_sub(KEEP_JOBS)
+    for id in ended {
+        let folders = service.folders(id)
+        let written = try std.sys.Fs.lstat(folders.journal())
+        let .Ok(found) = written else { continue }
+        if seconds_of(found.modified) >= before { continue }
+        Shared.with_mutex(service.state, { mut state => state.jobs.retain { job => job.summary.id != id } })
+        forget_journal(service.journals, folders.journal())
+        let _ = try std.sys.Fs.remove_tree(folders.all)
+    }
+    let cleaned = try {
+        service.store.clean()?
+        service.clean_environments()?
+    }
+    if cleaned is .Err(error) { std.sys.Stdio.eprintln("what is old could not all be thrown away: ${error.kind}") }
+}
+
+priv fn Service.clean_environments(service: Service) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let folder = service.here.places.environments()
+    let notes = names_in(folder)
+    if notes.is_empty() { return }
+    let .Ok(runtime) = try Runtime.find(service.here) else { return }
+    let kept: Vec<Kept> = []
+    for note in notes {
+        match runtime.size_of(image_of(note)) {
+            .Some(size) => kept.push(Kept { name: note.clone(), size, used: seconds_of(std.sys.Fs.lstat(at(folder, note))?.modified) })
+            .None => std.sys.Fs.remove(at(folder, note))?
+        }
+    }
+    for note in too_much(move kept, MOST_ENVIRONMENTS, 18_446_744_073_709_551_615) {
+        // One that a job uses now stays, and so does its note.
+        let removed = try runtime.remove_image(image_of(note))
+        if removed is .Ok(_) { std.sys.Fs.remove(at(folder, note))? }
+    }
+}
+
+/// An image's id, from what its note is called.
+priv fn image_of(note: str) -> str {
+    let parts = try note.split_once("-")
+    if parts is .Ok(parts) { "${parts.before}:${parts.after}" } else { note.clone() }
+}
+
+/// End the service, and this program with this code: its jobs are stopped, and what waited is lost.
+pub fn Service.close(service: Service, code: u8) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let waiting: Vec<str> = Shared.with_mutex(service.state, { mut state =>
+        state.is_closing = true
+        for job in mut state.jobs { job.stops += 1 }
+        std.mem.take(mut state.queue.waiting)
+    })
+    for id in waiting { service.end_unstarted(id, .Lost) }
+    let since = std.sys.Clock.now()
+    while std.sys.Clock.now().saturating_sub(since) < LAST_WAIT_NS {
+        let is_done = Shared.with_mutex(service.state, { mut state => state.jobs.all({ job => job.has_ended() }) })
+        if is_done { break }
+        sleep_ms(50)
+    }
+    let _ = try std.sys.Fs.remove(service.here.places.socket())
+    std.sys.Process.exit(code)
+}

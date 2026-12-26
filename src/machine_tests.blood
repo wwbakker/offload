@@ -1,0 +1,21 @@
+namespace offload
+
+test "a load is read as Linux and macOS say it" {
+    assert first_number("0.52 0.58 0.59 1/389 12345") == .Some(0.52)
+    assert first_number("{ 2,31 2,20 2,10 }") == .Some(2.31)
+    assert first_number("") is .None
+}
+
+test "the load of jobs does not count as other work" {
+    assert is_overloaded(1.5, 0, .None) && is_overloaded(1.5, 0, .Some(600))
+    assert !is_overloaded(1.5, 2, .None) && !is_overloaded(1.5, 0, .Some(60)) && !is_overloaded(0.5, 0, .None)
+}
+
+test "a machine is not shared unless it says so" {
+    let config = parse_machine("slots = 0")?
+    assert config.slots_with(8) == 0 && !config.shared
+    let usual = MachineConfig {}
+    assert usual.slots_with(8) == 2 && usual.slots_with(1) == 1 && usual.slots_with(9) == 3
+    let unknown = try parse_machine("share = true")
+    assert unknown is .Err(_)
+}

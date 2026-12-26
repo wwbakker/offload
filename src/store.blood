@@ -1,0 +1,145 @@
+namespace offload
+
+// The files of projects, kept by what is in them, so that each is sent once.
+
+/// The most that is kept, in bytes.
+const MOST_FILES: u64 = 2_147_483_648
+/// What was asked for this lately can be about to be used. In seconds.
+const IN_USE: u64 = 3600
+/// The time of every file a build reads, in seconds since 1970: when it was last written is no reason to build again.
+const BUILD_TIME: u64 = 946_684_800
+
+pub struct Store { dir: str }
+
+pub fn Store.in_folder(dir: str) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    Store { dir: dir.clone() }
+}
+
+/// Whether it is only hex digits: it names a file here, and a caller said it.
+pub fn is_hex(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_hexdigit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn path_of(store: Store, hash: str) -> str fails { std.sys.IoError } {
+    if hash.len() != 64 || !is_hex(hash) { fail std.sys.io(.Invalid, "that is no hash") }
+    at(store.dir, "${hash[0..2]}/${hash[2..64]}")
+}
+
+/// Whether a file is here. One that is is not thrown away for a while.
+pub fn Store.has(store: Store, hash: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let touched = try std.sys.Fs.set_times(path_of(store, hash)?, .Omit, .Now)
+    if touched is .Err(error) { (if error.kind is .NotFound { return false } else { fail error.clone() }) }
+    true
+}
+
+/// A file as it comes in.
+pub linear struct Adding {
+    file: std.os.Fd
+    path: str
+    hash: std.hash.Blake3
+}
+
+pub fn Store.add(store: Store) -> Adding needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = at(store.dir, ".${random_name()?}")
+    Adding { file: std.sys.Fs.open(path, .CreateNew)?, path, hash: std.hash.Blake3.new() }
+}
+
+pub fn Adding.write(mut adding: Adding, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    adding.hash.update(bytes)
+    std.sys.Fs.write_all(adding.file, bytes)?
+}
+
+/// Not keep it after all.
+pub fn Adding.drop(move adding: Adding) needs { std.sys.Fs } {
+    let Adding { file, path, .. } = move adding
+    std.sys.Fs.close_quiet(move file)
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Keep it. Answers its hash, which is made here: a caller is not believed on it.
+pub fn Store.keep(store: Store, move adding: Adding) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Adding { file, path, hash } = move adding
+    std.sys.Fs.close_quiet(move file)
+    let name = hex_of(hash.finish())
+    let to = path_of(store, name)?
+    std.sys.Fs.make_dir_all(folder_of(to))?
+    std.sys.Fs.rename(path, to)?
+    name
+}
+
+priv fn hex_of(hash: [u8; 32]) -> str { std.text.to_hex(hash[..].to_vec()) }
+
+pub fn hash_of_text(text: str) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(std.bytes.of_str(text))
+    hex_of(hash.finish())
+}
+
+/// The hash a file has here.
+pub fn hash_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.hash.Blake3.new()
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(file, mut bytes, CHUNK)? > 0 {
+        hash.update(bytes.view_of())
+        bytes.clear()
+    }
+    hex_of(hash.finish())
+}
+
+/// Lay out the files that are for all, or those that are only for the job, in a new folder, as the project has them.
+pub fn Store.lay_out(store: Store, entries: Vec<Entry>, included: bool, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let folders = [folder_of(entry.path) for entry in entries if entry.included == included && entry.content is .File(_)]
+    for folder in sorted(move folders) { std.sys.Fs.make_dir_all(at(dir, folder))? }
+    for entry in entries {
+        if entry.included != included { continue }
+        let .File(hash) = entry.content else { continue }
+        lay_file(path_of(store, hash)?, at(dir, entry.path), entry.mode & 0o777)?
+    }
+    // Last, and with every folder there already, so that nothing is ever laid out through one.
+    let links = [entry.clone() for entry in entries if entry.included == included && entry.content is .Link(_)]
+    for entry in links { std.sys.Fs.make_dir_all(folder_of(at(dir, entry.path)))? }
+    for entry in links { if entry.content is .Link(target) { std.sys.Fs.symlink(target, at(dir, entry.path))? } }
+}
+
+priv fn lay_file(from: str, to: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    // Fails when the same file was laid out before.
+    let output = std.sys.Fs.open(to, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move output)
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(input, mut bytes, CHUNK)? > 0 {
+        std.sys.Fs.write_all(output, bytes.view_of())?
+        bytes.clear()
+    }
+    std.sys.set_file_mode(output, mode)?
+    std.sys.Fs.set_times_fd(output, .Omit, .At(std.time.Timestamp { ns: (BUILD_TIME * NS_PER_SECOND).to_i64() }))?
+}
+
+priv fn unless_gone<T: Clone>(result: Result<T, std.sys.IoError>) -> Option<T> fails { std.sys.IoError } {
+    match result {
+        .Ok(value) => .Some(value.clone())
+        .Err(error) => if error.kind is .NotFound { .None } else { fail error.clone() }
+    }
+}
+
+/// Throw away what was not used for the longest time, when there is too much.
+pub fn Store.clean(store: Store) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let kept: Vec<Kept> = []
+    for folder in std.sys.Fs.list(store.dir)? {
+        if !(folder.kind is .Dir) { continue }
+        let path = at(store.dir, folder.name)
+        for file in std.sys.Fs.list(path)? {
+            let name = at(path, file.name)
+            // Another job that ended just now throws away too.
+            let .Some(found) = unless_gone(try std.sys.Fs.lstat(name))? else { continue }
+            kept.push(Kept { name, size: found.len, used: seconds_of(found.modified) })
+        }
+    }
+    for path in too_much(move kept, MOST_FILES, now_seconds().saturating_sub(IN_USE)) { let _ = unless_gone(try std.sys.Fs.remove(path))? }
+}

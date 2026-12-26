@@ -1,0 +1,156 @@
+namespace offload
+
+// What happened in a job, in a file that only grows: its events, its output and its results. Anybody can read it
+// from the start, while it is written and after. One thread at a time writes to one.
+
+/// How far each journal is, and a bell that rings when that changes: std has nothing to wait for a change with.
+pub linear struct Journals {
+    priv written: std.SecureMap<str, Written>
+    /// A bell rings once: there is a new one each time.
+    priv bell: Shared<std.sync.WaitFlag>
+    /// Somebody listens for it.
+    priv is_awaited: bool
+}
+
+@derive(Copy)
+priv struct Written {
+    length: u64
+    /// Nothing comes after what is there.
+    closed: bool
+}
+
+pub fn Journals.new() -> Shared<Mutex<Journals>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let written: std.SecureMap<str, Written> = std.SecureMap.new()?
+    Shared.new_mutex(Journals { written: move written, bell: Shared.new(std.sync.WaitFlag.new()), is_awaited: false })
+}
+
+pub fn release_journals(move journals: Shared<Mutex<Journals>>) {
+    Shared.release_mutex_with(move journals, { move journals =>
+        let Journals { bell, .. } = move journals
+        Shared.release(move bell)
+    })
+}
+
+priv fn note(journals: view Shared<Mutex<Journals>>, path: str, added: u64, closed: bool) {
+    Shared.with_mutex(journals, { mut journals =>
+        let before = journals.written.get_cloned(path) ?? Written { length: 0, closed: false }
+        journals.written.insert(path.clone(), Written { length: before.length + added, closed: before.closed || closed })
+        if journals.is_awaited {
+            let rung = std.mem.replace(mut journals.bell, Shared.new(std.sync.WaitFlag.new()))
+            Shared.with(rung, { bell => bell.notify_all() })
+            Shared.release(move rung)
+            journals.is_awaited = false
+        }
+    })
+}
+
+/// Begin one, where there is none.
+pub fn create_journal(journals: view Shared<Mutex<Journals>>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(std.sys.Fs.open(path, .CreateNew)?)?
+    note(journals, path, 0, false)
+}
+
+/// Know one that is there already, to read or to write its end.
+pub fn open_journal(journals: view Shared<Mutex<Journals>>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    note(journals, path, std.sys.Fs.lstat(path)?.len, false)
+}
+
+/// Not know it any more.
+pub fn forget_journal(journals: view Shared<Mutex<Journals>>, path: str) {
+    Shared.with_mutex(journals, { mut journals => let _ = journals.written.remove(path) })
+}
+
+pub fn write_journal(journals: view Shared<Mutex<Journals>>, path: str, kind: Kind, bytes: [u8]) needs { std.sys.Fs } fails { Unheard } {
+    let frame = std.bytes.Bytes.with_capacity(bytes.len() + HEAD)
+    put_frame(mut frame, kind, bytes)?
+    append_to(path, frame.view_of()) catch { error => fail Unheard.Io(error) }
+    note(journals, path, frame.len(), false)
+}
+
+priv fn append_to(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+pub fn write_event(journals: view Shared<Mutex<Journals>>, path: str, event: Event) needs { std.sys.Fs } fails { Unheard } {
+    write_journal(journals, path, .Message, std.bytes.of_str(std.json.encode(event)))?
+}
+
+pub fn close_journal(journals: view Shared<Mutex<Journals>>, path: str) { note(journals, path, 0, true) }
+
+/// Wait until there is more than was sent, or nothing more to come. Answers how much there is.
+priv fn wait_for_more(journals: view Shared<Mutex<Journals>>, path: str, sent: u64) -> u64 {
+    loop {
+        let (length, bell): (u64, Option<Shared<std.sync.WaitFlag>>) = Shared.with_mutex(journals, { mut journals =>
+            // One that is not known any more was thrown away: nothing more comes.
+            let written = journals.written.get_cloned(path) ?? Written { length: sent, closed: true }
+            if written.length > sent || written.closed {
+                (written.length, .None)
+            } else {
+                journals.is_awaited = true
+                (sent, .Some(journals.bell.share()))
+            }
+        })
+        match move bell {
+            .None => return length
+            .Some(bell) => {
+                Shared.with(bell, { bell => let _ = bell.wait_cancel(.None) })
+                Shared.release(move bell)
+            }
+        }
+    }
+}
+
+/// Send all there is and all that comes, until the journal is closed.
+pub fn follow_journal(journals: view Shared<Mutex<Journals>>, path: str, send: ([u8]) -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let sent: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let length = wait_for_more(journals, path, sent)
+        if length <= sent { return }
+        while sent < length {
+            let read = std.sys.Fs.read_some_max(file, mut bytes, std.num.min(length - sent, CHUNK))?
+            if read == 0 { fail std.sys.io(.UnexpectedEof, path) }
+            send(bytes.view_of())?
+            bytes.clear()
+            sent += read
+        }
+    }
+}
+
+/// Leave out what comes after this.
+pub fn cut_off(path: str, length: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    if std.sys.Fs.size(file)? > length { std.sys.Fs.truncate(file, length)? }
+}
+
+/// The last event of a journal, which says how the job ended if it did, and how far its frames are whole.
+pub fn last_event(path: str) -> (Option<Event>, u64) needs { std.sys.Fs } fails { std.sys.IoError, Unheard } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let last: Option<Event> = .None
+    let from: u64 = 0
+    let whole: u64 = 0
+    // One that was cut off in the middle of a frame did not end.
+    while size - from >= HEAD {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(file, from, HEAD, mut bytes)? < HEAD { break }
+        let head = try read_head(bytes.view_of())
+        let .Ok((kind, length)) = head else { break }
+        from += HEAD
+        if size - from < length { break }
+        if kind is .Message {
+            bytes.clear()
+            if std.sys.Fs.read_at(file, from, length, mut bytes)? < length { break }
+            last = .Some(read_message<Event>(bytes.view_of())?)
+        }
+        from += length
+        whole = from
+    }
+    (last, whole)
+}

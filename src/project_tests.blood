@@ -1,0 +1,15 @@
+namespace offload
+
+test "a config goes before a repository that is nearer" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let deep = at(root, "repo/src")
+        std.sys.Fs.make_dir_all(at(root, "repo/.git"))?
+        std.sys.Fs.make_dir_all(deep)?
+        assert root_of(deep) == at(root, "repo")
+        write_text(at(root, CONFIG_FILE), "")?
+        assert root_of(deep) == root
+    }
+}

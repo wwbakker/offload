@@ -1,0 +1,134 @@
+namespace offload
+
+// What a service does with callers that say anything at all. An index or a sum that is wrong would end the whole
+// program, and all its jobs with it: a caller must not find one.
+
+fn Machinery.call(machinery: Machinery) -> Link needs { Local } fails { Wrong } {
+    Link.over(fine("the service", try Local.connect(at(machinery.home.path(), "state/service.sock")))?)
+}
+
+/// Say these bytes, and hear all that is answered.
+fn Machinery.hears(machinery: Machinery, bytes: [u8]) needs { std.sys.Net, Sockets, Local } fails { Wrong } {
+    let link = machinery.call()?
+    let _ = try wait_at_most(link.fd, 2)
+    let _ = try link.send_frames(bytes)
+    let _ = try std.sys.Net.shutdown_write(link.fd)
+    link.wait_for_end()
+    link.close()
+}
+
+/// A greeting, and then this as a request.
+priv fn after_hello(request: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    let _ = try { put_message(mut bytes, Hello { protocol: PROTOCOL })?; put_frame(mut bytes, .Message, std.bytes.of_str(request))? }
+    bytes
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a service hears nonsense, and goes on" {
+    provide { std.sys.Host, std.os.Libc, Sockets, Local.Live } {
+        let machinery = Machinery.without_jobs(1)?
+        let went = try hears_nonsense(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn hears_nonsense(machinery: Machinery) needs { std.sys.Fs, std.sys.Net, std.sys.Process, Sockets, Local } fails { Wrong } {
+    expect(machinery.told(["list"])?.is_fine(), "there is no service")?
+    let pid = machinery.pid()
+    let raw: Vec<str> = [
+        "", "\0", "\0\0\0", "GET / HTTP/1.1\r\n\r\n", "\u{9}\0\0\0\0", "\0\0\0\0\0", "\0\0\0\0\u{10}", "\0\u{5}\0\0\0abc",
+        "\u{3}\0\0\0\0\u{3}\0\0\0\0",
+    ]
+    for one in raw { machinery.hears(std.bytes.of_str(one))? }
+    // As long as can be said, and then nothing.
+    machinery.hears([0, 255, 255, 255, 255])?
+    machinery.hears([0, 0, 0, 0, 16])?
+    machinery.hears([1, 0, 0, 0, 16, 65])?
+    let hash = std.text.repeat("ab", 32)
+    let entry = "{\"path\":\"a\",\"mode\":4294967295,\"modified\":18446744073709551615,\"included\":true,\"content\":{\"File\":{\"hash\":\"HASH\"}}}"
+    let spec = "{\"Submit\":{\"project\":\"\",\"root\":\"\",\"inside\":\"\",\"environment\":\"\",\"arch\":null,\"env\":[],\"command\":[\"a\"],\"out\":[],\"verbose\":false,\"entries\":[ENTRY]}}"
+    let whole = spec.replace("ENTRY", entry.replace("HASH", hash))
+    let requests: Vec<str> = [
+        "", "null", "\"\"", "\"Nothing\"", "{}", "{\"Stop\":{}}", "{\"Stop\":{\"id\":\"\"}}", "{\"Follow\":{\"id\":\"../../..\"}}",
+        "{\"Stop\":{\"id\":\"é\\u0000\"}}", "{\"Offer\":{\"environment\":\"../../../etc\"}}", "{\"Offer\":{\"environment\":\"é\"}}",
+        std.text.repeat("[", 100_000), std.text.repeat("{\"Stop\":", 100_000), "{\"Submit\":null}", "\"List\"x", "\"\\ud800\"",
+        spec.replace("ENTRY", ""), spec.replace("[ENTRY]", "null"), spec.replace("ENTRY", entry.replace("HASH", "")),
+        // As many bytes as a hash has, and none of them a digit.
+        spec.replace("ENTRY", entry.replace("HASH", std.text.repeat("é", 32))),
+        spec.replace("ENTRY", entry.replace("HASH", "../${std.text.repeat("a", 61)}")),
+        whole.clone(), whole.replace("\"path\":\"a\"", "\"path\":\"../a\""), whole.replace("\"path\":\"a\"", "\"path\":\"\""),
+        whole.replace("4294967295", "4294967296"), whole.replace("4294967295", "-1"), whole.replace("4294967295", "1e99"),
+        whole.replace("\"out\":[]", "\"out\":[\"/etc\"]"), whole.replace("\"inside\":\"\"", "\"inside\":\"a/../..\""),
+    ]
+    for request in requests { machinery.hears(after_hello(request).view_of())? }
+    // It asks for the file, and is given something else.
+    for answer in ["\u{1}\u{1}\0\0\0a", "\0\u{2}\0\0\0{}", "\u{3}\u{4}\0\0\0ab", "\u{3}\u{1}\0\0\0a\0\u{4}\0\0\0null", "\0\u{4}\0\0\0null\0\u{4}\0\0\0null"] {
+        let bytes = after_hello(whole)
+        bytes.push_bytes(std.bytes.of_str(answer))
+        machinery.hears(bytes.view_of())?
+    }
+    // Three of these are jobs after all: one without files, and two whose file is another by the time it is asked for.
+    let rows = machinery.list()?
+    expect(rows.len() == 3 && rows.all({ row => row.stands == "stopped" || row.stands == "failed" }), "$rows")?
+    expect(machinery.pid() == pid, "the service ended: ${text_of(at(machinery.home.path(), "state/service.log")) ?? ""}")?
+    expect(names_in(at(machinery.home.path(), "state/jobs")).len() == 3, "something is left of a job that is none")?
+    let left = [name.clone() for name in names_in(at(machinery.home.path(), "state")) if name.starts_with("incoming-")]
+    expect(left.is_empty(), "something is left")?
+}
+
+/// Two jobs that no caller of ours asks for, given to the service itself.
+@tag("program") @tag("containers") @timeout(ms: 60000)
+test "a job that cannot be is an end like any other" {
+    provide { std.sys.Host, std.os.Libc, Sockets, Local.Live } {
+        let machinery = Machinery.new(1)?
+        let went = try impossible_jobs(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn impossible_jobs(machinery: Machinery) needs { std.sys.Fs, std.sys.Net, std.sys.Process, Sockets, Local } fails { Wrong } {
+    expect(machinery.told(["list"])?.is_fine(), "there is no service")?
+    let pid = machinery.pid()
+    let usual = Spec {
+        project: "a\0b\n", root: "/no\0where", inside: "", environment: "FROM $IMAGE\nWORKDIR /work\n", arch: .None, env: [],
+        command: ["true"], out: [], verbose: true, entries: [],
+    }
+    let nul = usual.clone()
+    nul.command = ["echo", "a\0b"]
+    expect(machinery.asks(nul)? is .Failed(_), "a command with a zero byte in it runs")?
+    let odd = usual.clone()
+    odd.env = [Variable { name: "", value: "" }, Variable { name: "A\0", value: "\0" }]
+    expect(machinery.asks(odd)? is .Failed(_), "variables without a name are set")?
+    let no_environment = usual.clone()
+    no_environment.environment = "\0"
+    expect(machinery.asks(no_environment)? is .Failed(_), "it runs in nothing")?
+    let far = usual.clone()
+    far.entries = [Entry { path: "a", mode: 4_294_967_295, modified: 18_446_744_073_709_551_615, included: false, content: .Link("b\nc") }]
+    expect(machinery.asks(far)? == .Exited(0), "a time no clock says keeps a job from running")?
+    expect(machinery.asks(usual)? == .Exited(0), "it does not run jobs any more")?
+    expect(machinery.pid() == pid, "the service ended")?
+}
+
+/// Have a job run, and answer how it ended.
+fn Machinery.asks(machinery: Machinery, spec: Spec) -> Outcome needs { std.sys.Net, Local } fails { Wrong } {
+    let link = machinery.call()?
+    let heard = try {
+        link.send(Hello { protocol: PROTOCOL })?
+        let _ = link.receive<Welcome>()?
+        link.send(Request.Submit(spec.clone()))?
+        let answer = link.receive<Submitting>()?
+        if !(answer is .Accepted(_)) { fail Unheard.Invalid("it is not accepted") }
+        link.send(Nothing {})?
+        let outcome: Outcome = .Lost
+        while link.next()? is .Some(frame) {
+            if frame.kind != .Message { continue }
+            if read_message<Event>(frame.bytes)? is .Ended(how) { outcome = how.clone() }
+        }
+        outcome
+    }
+    link.close()
+    fine("the job", heard)?
+}

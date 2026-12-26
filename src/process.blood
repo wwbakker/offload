@@ -1,0 +1,79 @@
+namespace offload
+
+// Running other programs. Each is in a group of its own: a Ctrl-C is for this program, which stops its jobs itself.
+
+/// How long one stream is listened to before the other has its turn: a child's streams can only be waited for one
+/// at a time.
+const LISTEN_NS: u64 = 20_000_000
+
+pub struct Ran {
+    exit: std.sys.Exit
+    output: std.bytes.Bytes
+    errors: str
+}
+
+pub fn Ran.is_fine(ran: Ran) -> bool { ran.exit is .Code(0) }
+
+pub fn Ran.text(ran: Ran) -> str { std.text.from_utf8_lossy(ran.output.view_of()).trim() }
+
+pub fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command
+}
+
+pub fn spawn(command: std.sys.Command, stdin: std.sys.StdinMode) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+/// Run it to its end, and answer all it said.
+pub fn run_to_end(command: std.sys.Command) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = spawn(command, .Null)?
+    finish(move child)?
+}
+
+/// Read what is left, and wait for the end.
+pub fn finish(move child: std.sys.IoChild) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    let read = try read_all(mut child, mut output)
+    if read is .Err(error) {
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+    let ended = std.sys.IoChild.close(move child)?
+    Ran { exit: ended.status, output, errors: ended.stderr.trim() }
+}
+
+priv fn read_all(mut child: std.sys.IoChild, mut output: std.bytes.Bytes) fails { std.sys.IoError } {
+    while child.read_stdout_some(mut output)? > 0 {}
+}
+
+/// Which of a child's streams have ended.
+@derive(Copy)
+pub struct Streams { output_ended: bool = false, errors_ended: bool = false }
+
+pub fn Streams.have_ended(streams: Streams) -> bool { streams.output_ended && streams.errors_ended }
+
+/// Give what a child says next to `hear`, or nothing when it is silent for a moment.
+pub fn listen(mut child: std.sys.IoChild, mut streams: Streams, hear: (Kind, [u8]) -> ()) fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if !streams.output_ended {
+        if in_time(try child.read_stdout_within(mut bytes, LISTEN_NS))? is .Some(read) {
+            if read == 0 { streams.output_ended = true } else { hear(.Stdout, bytes.view_of()) }
+        }
+        bytes.clear()
+    }
+    if !streams.errors_ended {
+        let wait: u64 = if streams.output_ended { LISTEN_NS } else { 0 }
+        if in_time(try child.read_stderr_within(mut bytes, wait))? is .Some(read) {
+            if read == 0 { streams.errors_ended = true } else { hear(.Stderr, bytes.view_of()) }
+        }
+    }
+}
+
+priv fn in_time(read: Result<u64, std.sys.IoError>) -> Option<u64> fails { std.sys.IoError } {
+    match read {
+        .Ok(n) => .Some(n)
+        .Err(error) => if error.kind is .TimedOut { .None } else { fail error.clone() }
+    }
+}

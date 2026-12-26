@@ -222,21 +222,28 @@ are ever removed.
 
 ## Language
 
-Rust, as a first choice to learn from: strict types, one small file to install, and a quick start.
+[Blood](https://github.com/anomalyco/blood), after a first version in Rust: strict types, one small file to install, and
+a quick start. What a function touches (files, the network, other programs, the clock) is in its type, and what must be
+closed or ended cannot be forgotten. It is a very young language, so its version is pinned in `package.blood`.
 
 - Docker and Tailscale are used through their own command lines, which are the same on Linux and macOS.
 - Data and rules are kept apart from what does something: which files go, which machine is chosen and what
   the Dockerfile says are pure functions, tested without Docker or a network.
-- States and failures are types (`enum`, `Result`), so the compiler says which one was not handled.
-- A program for macOS is built on macOS: building it on Linux takes Apple's own files.
-
-TypeScript with Effect, built with Bun, is what to go back to if Rust slows the work down. It was measured on one
-Linux machine: 32 ms to start and about 39 MB for an idle service, which is good enough for jobs that take seconds.
+- States and failures are types (`enum`, `fails`), so the compiler says which one was not handled.
+- A mistake that traps, such as an index that is not there, ends the whole service and not only one job. So what a
+  caller, a file or another program says is checked before it is used, and `src/callers_tests.blood` says all kinds of
+  nonsense to a service, which must still answer.
+- What a caller and a service say to each other, and what is on disk, is as the Rust version had it: either can take the
+  place of the other.
 
 ## Built so far
 
-All of the above, for Linux and macOS, and tried between a Linux machine of 16 threads and a Mac of 8 (arm64) in one home
-network, both with Podman. The Mac takes 0.8 s for the smallest job.
+All of the above, for Linux and macOS. The Rust version was tried between a Linux machine of 16 threads and a Mac of 8
+(arm64) in one home network, both with Podman, and all but the last paragraph was measured with it. The Mac takes 0.8 s
+for the smallest job.
+
+The version in Blood passes its tests on both, a service that is installed with `systemd` or `launchd` included. The Mac ran jobs
+for the Linux machine with it, given by either version: output, exit code, results and Ctrl-C are as they are here.
 
 Tried with the unit tests of a project of 1,500 files (3,207 tests), which use all threads by themselves:
 
@@ -256,8 +263,9 @@ What `offload` adds to a job there is 4 s on the Linux machine and 5.5 s on the 
 before. Almost 3 of them are Podman finding that nothing is to be built: it opens each base image and looks at what the
 steps copy.
 
-Through the service, a job in a small image takes 0.44 s, starting the service included. With 20,000 small files
-it takes 4 s, of which Podman takes 2.3 s to put them in the container. The service itself uses 6 MB.
+Through the service, a job in a small image takes 0.46 s, starting the service included. With 20,000 small files
+it takes 3.5 s, most of it for Podman to put them in the container, and with one file of 300 MB it takes 2 s. The service
+itself uses 5 MB. The Rust version did the same on that machine, but for the big file, which took it 1.6 s.
 
 ## To verify
 

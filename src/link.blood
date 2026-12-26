@@ -1,0 +1,134 @@
+namespace offload
+
+/// What std has no word for.
+pub shareable extern service Sockets {
+    fn set_option(fd: i32, level: i32, name: i32, @ptr value: [i64], length: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn peer(fd: i32, @ptr mut address: [u8], @ptr mut length: [u32]) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// Reaching the service of this machine, from any thread: `std.sys.Unix` can only be used from the first.
+pub shareable service Local default Local.Live {
+    fn connect(path: str) -> std.os.Fd from {} fails { std.sys.IoError };
+}
+
+pub layer Local.Live: Local needs { std.os.Libc } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_connect(path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    }
+}
+
+priv fn set(fd: std.os.Fd, level: i32, name: i32, value: [i64], length: u32) needs { Sockets } fails { Unheard } {
+    try { let _ = Sockets.set_option(fd.borrow().raw_fd(), level, name, value, length)? } catch {
+        std.os.Errno { code } => fail Unheard.Io(std.sys.io_of(code, ""))
+    }
+}
+
+/// Notice within a minute or so that the other machine is gone, also when nothing is said.
+pub fn keep_alive(fd: std.os.Fd) needs { Sockets } fails { Unheard } {
+    let is_macos = std.os.target() is .MacOs
+    let tcp: i32 = 6
+    set(fd, tcp, 1, [1], 4)? // TCP_NODELAY
+    if is_macos { set(fd, 0xffff, 8, [1], 4)? } else { set(fd, 1, 9, [1], 4)? } // SO_KEEPALIVE
+    set(fd, tcp, if is_macos { 0x10 } else { 4 }, [20], 4)? // seconds of silence before it is asked
+    set(fd, tcp, if is_macos { 0x101 } else { 5 }, [10], 4)? // seconds between two times
+    set(fd, tcp, if is_macos { 0x102 } else { 6 }, [4], 4)? // how often without an answer
+}
+
+/// Where a connection comes from.
+pub fn peer_of(fd: std.os.Fd) -> std.sys.SocketAddr needs { Sockets } fails { Unheard } {
+    let address: Vec<u8> = Vec.filled(128, 0)
+    let length: Vec<u32> = [128]
+    try { let _ = Sockets.peer(fd.borrow().raw_fd(), mut address, mut length)? } catch {
+        std.os.Errno { code } => fail Unheard.Io(std.sys.io_of(code, ""))
+    }
+    // A `sockaddr`: what kind it is, the port, and for IPv4 the address or for IPv6 a number and then the address.
+    let port = address[2].to_u16() * 256 + address[3].to_u16()
+    if length[0] < 28 {
+        std.sys.SocketAddr.v4(.from_octets([address[4], address[5], address[6], address[7]]), port)
+    } else {
+        let octets: [u8; 16] = [0; 16]
+        for i in 0..16 { octets[i] = address[8 + i] }
+        std.sys.SocketAddr.v6(.from_octets(octets), port)
+    }
+}
+
+/// How long the other side can be silent when something is expected of it. For ever, when 0.
+pub fn wait_at_most(fd: std.os.Fd, seconds: i64) needs { Sockets } fails { Unheard } {
+    // A `timeval`: seconds, and then microseconds.
+    if std.os.target() is .MacOs { set(fd, 0xffff, 0x1006, [seconds, 0], 16)? } else { set(fd, 1, 20, [seconds, 0], 16)? }
+}
+
+/// A connection with another program of ours.
+pub linear struct Link {
+    fd: std.os.Fd
+    /// What was received, of which the first `read` bytes were used.
+    input: std.bytes.Bytes
+    read: u64
+    /// What is to be sent.
+    output: std.bytes.Bytes
+}
+
+pub fn Link.over(move fd: std.os.Fd) -> Link {
+    Link { fd, input: std.bytes.Bytes.new(), read: 0, output: std.bytes.Bytes.new() }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move link
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Have this many bytes to read, or answer that the other side ended before the first of them.
+priv fn fill(mut link: Link, count: u64) -> bool needs { std.sys.Net } fails { Unheard } {
+    if link.read == link.input.len() { link.input.clear(); link.read = 0 }
+    while link.input.len() - link.read < count {
+        if link.read > 0 { link.input.consume(link.read); link.read = 0 }
+        let received = std.sys.Net.recv(link.fd, mut link.input) catch { error => fail Unheard.Io(error) }
+        if received == 0 { (if link.input.is_empty() { return false } else { fail Unheard.Ended }) }
+    }
+    true
+}
+
+/// The next frame, or nothing where the other side ended between two.
+pub fn Link.next(mut link: Link) -> Option<Frame> needs { std.sys.Net } fails { Unheard } {
+    if !fill(mut link, HEAD)? { return .None }
+    let (kind, length) = read_head(link.input.view_range(link.read, link.read + HEAD))?
+    if !fill(mut link, HEAD + length)? { fail Unheard.Ended }
+    let from = link.read + HEAD
+    let bytes = link.input.view_range(from, from + length).to_vec()
+    link.read = from + length
+    .Some(Frame { kind, bytes })
+}
+
+pub fn Link.receive<T: std.Json>(mut link: Link) -> T needs { std.sys.Net } fails { Unheard } {
+    let .Some(frame) = link.next()? else { fail Unheard.Ended }
+    if frame.kind != .Message { fail Unheard.Invalid("a message was expected") }
+    read_message<T>(frame.bytes)?
+}
+
+/// Read on until the other side ends.
+pub fn Link.wait_for_end(mut link: Link) needs { std.sys.Net } {
+    let next = try link.next()
+    while next is .Ok(.Some(_)) { next = try link.next() }
+}
+
+/// Send what waits to be sent.
+pub fn Link.flush(mut link: Link) needs { std.sys.Net } fails { Unheard } {
+    std.sys.Net.send(link.fd, link.output.view_of()) catch { error => fail Unheard.Io(error) }
+    link.output.clear()
+}
+
+pub fn Link.send<T: std.Json>(mut link: Link, message: T) needs { std.sys.Net } fails { Unheard } {
+    put_message(mut link.output, message)?
+    link.flush()?
+}
+
+/// Send bytes that are frames already.
+pub fn Link.send_frames(mut link: Link, frames: [u8]) needs { std.sys.Net } fails { Unheard } {
+    std.sys.Net.send(link.fd, frames) catch { error => fail Unheard.Io(error) }
+}
+
+/// Have part of a file sent, now or with what comes next.
+pub fn Link.chunk(mut link: Link, bytes: [u8]) needs { std.sys.Net } fails { Unheard } {
+    put_frame(mut link.output, .Chunk, bytes)?
+    if link.output.len() >= CHUNK { link.flush()? }
+}

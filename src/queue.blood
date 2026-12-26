@@ -1,0 +1,32 @@
+namespace offload
+
+/// Whose turn it is: the first that came, when there is a slot.
+pub struct Queue {
+    waiting: Vec<str> = []
+    running: Vec<str> = []
+}
+
+pub fn Queue.add(mut queue: Queue, id: str) { queue.waiting.push(id.clone()) }
+
+/// The next job that may start with this many slots. It holds its slot from here on.
+pub fn Queue.next(mut queue: Queue, slots: u64) -> Option<str> {
+    if queue.running.len() >= slots { return .None }
+    let first = queue.waiting.try_remove(0)
+    if first is .Some(id) { queue.running.push(id.clone()) }
+    first
+}
+
+/// Give up a slot.
+pub fn Queue.end(mut queue: Queue, id: str) { queue.running.retain { running => running != id } }
+
+/// Take a job out that has not started. Answers whether it was there.
+pub fn Queue.leave(mut queue: Queue, id: str) -> bool {
+    let before = queue.waiting.len()
+    queue.waiting.retain { waiting => waiting != id }
+    queue.waiting.len() != before
+}
+
+/// How many there are, running or not.
+pub fn Queue.len(queue: Queue) -> u64 { queue.waiting.len() + queue.running.len() }
+
+pub fn Queue.is_idle(queue: Queue) -> bool { queue.len() == 0 }

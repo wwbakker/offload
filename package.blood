@@ -1,0 +1,15 @@
+/// Run a command on whichever of your machines has room, as if it ran here.
+Package {
+    name: "offload"
+    version: "0.1.0"
+    src: "src"
+    entry: "offload.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    // To notice that another machine is gone: std has no way to ask for it.
+    ffi: Ffi { symbols: ["setsockopt", "getpeername"] }
+    deps: [
+        Dep { name: "tar", source: .Blood, caps: [] },
+        Dep { name: "toml", source: .Blood, caps: [] },
+    ]
+}

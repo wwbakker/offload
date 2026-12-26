@@ -45,13 +45,16 @@ only to machines of your own, since they have your source.
 
 ## Build
 
-Needs Rust, git, and Podman or Docker. It runs on Linux and macOS.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.23, git, and Podman or Docker. It runs on Linux (arm64, or x86-64
+with AVX2), and on macOS 15 or newer on Apple silicon.
 
 ```sh
-cargo install --path .
-cargo test              # the tests in tests/ run real containers
-cargo test -- --ignored # also installs a service for a moment, under a name of its own
-cargo clippy --all-targets && cargo fmt --check
+blood build --release                      # makes ./offload
+install -d ~/.local/bin && install offload ~/.local/bin/
+blood check && blood lint
+blood test                                 # runs ./offload with real containers
+blood test --skip-tag containers           # those that need no Podman or Docker
+OFFLOAD_TEST_INSTALL=1 blood test --tag installs # installs a service for a moment, under a name of its own
 ```
 
 ## License

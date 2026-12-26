@@ -1,0 +1,133 @@
+namespace offload
+
+// Following a job: its output goes where this program's does, and its results into the project.
+
+/// The exit code when `offload` itself fails, as `docker run` has it.
+pub const OWN_FAILURE: u8 = 125
+/// 128 and the number of the signal, as a shell says it.
+pub const INTERRUPTED: u8 = 130
+pub const NOBODY_READS: u8 = 141
+
+/// Follow a job that was started before, from its start.
+pub fn logs(here: Here, on: Option<str>, id: str) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    let machine = machine_that_has(here, on, id)?
+    let link = reach(here, machine)?
+    let followed = try follow_from_start(here, machine, id, mut link)
+    link.close()
+    match followed? { .Ended(outcome) => code_of(outcome), .NobodyReads => NOBODY_READS }
+}
+
+priv fn follow_from_start(here: Here, machine: Machine, id: str, mut link: Link) -> Followed
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let answer = doing(TALKING, try { link.send(Request.Follow(id.clone()))?; link.receive<Reply<Summary>>()? })?
+    let summary = match answer { .Ok(summary) => summary.clone(), .Err(why) => fail Failure.Refused(why.clone()) }
+    // Otherwise its project is on another machine.
+    let is_here = is_from_here(here, machine, summary) && is_folder(summary.root)
+    follow(mut link, id, if is_here { summary.root } else { current_folder()? })?
+}
+
+/// Whether a job was asked for on this machine.
+priv fn is_from_here(here: Here, machine: Machine, job: Summary) -> bool needs { std.sys.Process } {
+    if machine == .Own { return job.from is .None }
+    let .Some(from) = job.from else { return false }
+    if read_tailnet(here) is .Some(net) { net.name == from.machine } else { false }
+}
+
+pub enum Followed {
+    Ended { outcome: Outcome }
+    /// Who read this program's output does not any more.
+    NobodyReads
+}
+
+pub fn code_of(outcome: Outcome) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Exited(code) => code
+        .Stopped => INTERRUPTED
+        .Failed(said) => {
+            say(said)
+            OWN_FAILURE
+        }
+        .Lost => {
+            say("the job was lost: the service that ran it ended. Run it again")
+            OWN_FAILURE
+        }
+    }
+}
+
+/// Whether a job can be called so. Another machine says it, and it names a folder here.
+pub fn is_job_name(id: str) -> bool {
+    if id == "" || id.len() > 64 { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) { return false } }
+    true
+}
+
+/// Follow a job's journal to its end.
+pub fn follow(mut link: Link, id: str, root: str) -> Followed needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { Failure } {
+    if !is_job_name(id) { fail Failure.Refused("the service calls the job $id, which no service does") }
+    let any_result = false
+    loop {
+        let next = try link.next()
+        let .Ok(.Some(frame)) = next else {
+            fail Failure.Refused("the connection is lost, and the job goes on if its service does: offload logs $id")
+        }
+        let shown: Result<(), std.sys.IoError> = match frame.kind {
+            .Stdout => try std.sys.Stdio.write_out(frame.bytes)
+            .Stderr => try std.sys.Stdio.write_err_bytes(frame.bytes)
+            .Chunk => .Ok(())
+            .Message => {
+                match doing(TALKING, try read_message<Event>(frame.bytes))? {
+                    .Waiting(ahead) => say(waiting_line(id, ahead))
+                    .Preparing | .Started => {}
+                    .Result(into) => {
+                        keep(mut link, results_of(root, id)?, into)?
+                        any_result = true
+                    }
+                    .NoResult(path) => say("--out $path: the job left nothing there")
+                    .Ended(outcome) => {
+                        if any_result { say("results in $RESULTS_DIR/$id/") }
+                        return .Ended(outcome.clone())
+                    }
+                }
+                .Ok(())
+            }
+        }
+        if shown is .Err(error) {
+            if error.kind is .BrokenPipe { return .NobodyReads }
+            fail Failure.Io { what: "the job's output could not be shown", problem: "${error.kind}" }
+        }
+    }
+}
+
+pub fn waiting_line(id: str, ahead: u64) -> str {
+    let which = if ahead == 0 { "it is next" } else if ahead == 1 { "1 job goes before it" } else { "$ahead jobs go before it" }
+    "job $id waits for a free slot: $which"
+}
+
+/// A folder of the job's own in the project, which git does not see.
+priv fn results_of(root: str, id: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let results = at(root, RESULTS_DIR)
+    let writing = "$results could not be written"
+    doing(writing, try std.sys.Fs.make_dir_all(results))?
+    doing(writing, try write_text(at(results, ".gitignore"), "*\n"))?
+    at(results, id)
+}
+
+/// Unpack the archive that comes next. Another machine says where in the results it goes.
+priv fn keep(mut link: Link, results: str, into: str) needs { std.sys.Fs, std.sys.Net } fails { Failure } {
+    let unpacking = Unpacking.into(results, into)?
+    let kept = try {
+        loop {
+            let next = doing(TALKING, try link.next())?
+            let .Some(frame) = next else { fail Failure.Io { what: TALKING, problem: "${Unheard.Ended}" } }
+            if frame.kind != .Chunk { fail Failure.Io { what: TALKING, problem: "${Unheard.Ended}" } }
+            if frame.bytes.is_empty() { break }
+            unpacking.add(frame.bytes)?
+        }
+        unpacking.finish()?
+    }
+    unpacking.drop()
+    kept?
+}

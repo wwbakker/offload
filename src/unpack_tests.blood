@@ -1,0 +1,111 @@
+namespace offload
+
+priv fn unpacked(root: str, entries: Vec<(tar.Header, str)>) -> Option<str> needs { std.sys.Fs } { unpacked_in(root, "", entries) }
+
+/// Unpack these, a few bytes at a time, and answer what went wrong.
+priv fn unpacked_in(root: str, within: str, entries: Vec<(tar.Header, str)>) -> Option<str> needs { std.sys.Fs } {
+    let archive: Vec<u8> = []
+    let packed: Option<()> = try {
+        let writer = tar.Writer.with_options(.raw())
+        for entry in entries { writer.write_entry(entry.0, std.bytes.of_str(entry.1), mut archive)? }
+        writer.finish(mut archive)?
+    }
+    if packed is .None { return .Some("not packed") }
+    let started = try Unpacking.into(root, within)
+    match move started {
+        .Err(failure) => .Some("$failure")
+        .Ok(unpacking) => {
+            let done = try {
+                let from: u64 = 0
+                while from < archive.len() {
+                    let to = std.num.min(from + 700, archive.len())
+                    unpacking.add(archive[from..to])?
+                    from = to
+                }
+                unpacking.finish()?
+            }
+            unpacking.drop()
+            if done is .Err(failure) { .Some("$failure") } else { .None }
+        }
+    }
+}
+
+priv fn a_result(path: str, text: str) -> (tar.Header, str) { (.file(path, text.len()), text.clone()) }
+
+test "results are unpacked as they were, also again" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = at(dir.path(), "out")
+        let folder = tar.Header.dir("dist")
+        folder.mode = 0o555
+        folder.mtime = 1000
+        let script = tar.Header.file("dist/deep/run", 2000)
+        script.mode = 0o750
+        script.mtime = 2000
+        let entries: Vec<(tar.Header, str)> = [
+            (folder, ""), (script, std.text.repeat("x", 2000)), (.symlink("dist/link", "/etc/passwd"), ""),
+            (.symlink("also", "dist"), ""), (.hardlink("dist/same", "dist/deep/run"), ""), a_result("dist/empty", ""),
+        ]
+        assert unpacked(root, entries) is .None
+        let run = std.sys.Fs.lstat(at(root, "dist/deep/run"))?
+        assert run.len == 2000 && run.mode & 0o777 == 0o750 && seconds_of(run.modified) == 2000
+        let made = std.sys.Fs.lstat(at(root, "dist"))?
+        assert made.mode & 0o777 == 0o555 && seconds_of(made.modified) == 1000
+        assert std.sys.Fs.read_link(at(root, "dist/link"))? == "/etc/passwd"
+        assert std.sys.Fs.lstat(at(root, "dist/same"))?.len == 2000
+        assert std.sys.Fs.lstat(at(root, "dist/empty"))?.len == 0
+        // For this test's own folder to go, and to have a second time.
+        let opened = std.sys.Fs.open(at(root, "dist"), .Read)?
+        defer std.sys.Fs.close_quiet(move opened)
+        std.sys.set_file_mode(opened, 0o755)?
+        assert unpacked(root, [a_result("dist/link", "now a file")]) is .None
+        assert std.sys.Fs.read_text(at(root, "dist/link"))? == "now a file"
+    }
+}
+
+test "nothing is written outside the folder for results" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = at(dir.path(), "out")
+        let outside = at(dir.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        assert unpacked(root, [a_result("../outside/a", "x")]) is .Some(_)
+        assert unpacked(root, [a_result("a/../../outside/a", "x")]) is .Some(_)
+        assert unpacked(root, [a_result(at(outside, "a"), "x")]) is .Some(_)
+        assert unpacked(root, [(.hardlink("a", "../outside"), "")]) is .Some(_)
+        // Through a link of the same archive: it is made last, so there it is in the way.
+        assert unpacked(root, [(.symlink("b", "../outside"), ""), a_result("b/a", "x")]) is .Some(_)
+        // Through one of an earlier time.
+        assert unpacked(root, [(.symlink("c", "../outside"), "")]) is .None
+        assert unpacked(root, [a_result("c/a", "x")]) is .Some(_)
+        // Also when that is where a whole archive is for, or the folder for all results is one.
+        assert unpacked_in(root, "c", [a_result("a", "x")]) is .Some(_)
+        assert unpacked_in(root, "c/deep", [a_result("a", "x")]) is .Some(_)
+        assert unpacked_in(root, "../outside", [a_result("a", "x")]) is .Some(_)
+        assert unpacked_in(at(root, "c"), "", [a_result("a", "x")]) is .Some(_)
+        assert names_in(outside) == []
+        assert (unpacked_in(root, "d/e", [(.dir("./"), ""), a_result("a", "x"), (.hardlink("b", "a"), "")]) ?? "") == ""
+        assert std.sys.Fs.read_text(at(root, "d/e/b"))? == "x"
+    }
+}
+
+test "an archive that is cut off, or none, is refused" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for text in ["", "GET / HTTP/1.1"] {
+            let bytes = std.bytes.of_str(text)
+            let unpacking = Unpacking.into(at(dir.path(), "out"), "")?
+            let done = try { unpacking.add(bytes)?; unpacking.finish()? }
+            unpacking.drop()
+            assert done is .Err(_)
+        }
+        let nonsense: Vec<u8> = Vec.filled(5000, 'x')
+        let unpacking = Unpacking.into(at(dir.path(), "out"), "")?
+        let done = try unpacking.add(nonsense)
+        unpacking.drop()
+        assert done is .Err(_)
+    }
+}

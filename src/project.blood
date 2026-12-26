@@ -1,0 +1,43 @@
+namespace offload
+
+/// The project a command is given in: where it starts, and what it says of its jobs.
+pub struct Project {
+    root: str
+    /// Where in the project the command was given.
+    inside: str
+    config: Config
+}
+
+/// The nearest folder with a config, else the nearest with a repository, else this one.
+priv fn root_of(here: str) -> str needs { std.sys.Fs } {
+    nearest(here, [CONFIG_FILE, DEFAULT_DOCKERFILE]) ?? nearest(here, [".git"]) ?? here.clone()
+}
+
+priv fn nearest(here: str, names: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = [here.clone()]
+    folders.append_cloned(folders_of(here))
+    for folder in folders { for name in names { if is_there(at(folder, name)) { return .Some(folder.clone()) } } }
+    .None
+}
+
+pub fn current_folder() -> str needs { std.sys.Fs } fails { Failure } {
+    doing("the current folder could not be read", try std.sys.Fs.resolve("."))?
+}
+
+pub fn find_project(asked: Asked) -> Project needs { std.sys.Fs } fails { Failure } {
+    let here = current_folder()?
+    let root = root_of(here)
+    let path = at(root, CONFIG_FILE)
+    let file = if is_there(path) { read_config(path)? } else { ConfigFile {} }
+    let config = resolve(file, asked, is_there(at(root, DEFAULT_DOCKERFILE))) catch { problem => fail Failure.Config(problem) }
+    let inside = if here == root { "" } else if root == "/" { here[1..].clone() } else { here[root.len() + 1..].clone() }
+    Project { root, inside, config }
+}
+
+priv fn read_config(path: str) -> ConfigFile needs { std.sys.Fs } fails { Failure } {
+    try { parse_config(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure.ConfigUnreadable { path: path.clone(), problem: "$kind" }
+        std.Malformed { .. } => fail Failure.ConfigUnreadable { path: path.clone(), problem: "it is not UTF-8" }
+        Unreadable { problem } => fail Failure.ConfigUnreadable { path: path.clone(), problem }
+    }
+}

@@ -1,0 +1,59 @@
+namespace offload
+
+/// One folder for all of it, instead of the usual places: for a second service beside the first.
+pub const HOME_VARIABLE: str = "OFFLOAD_HOME"
+
+/// Where the service keeps what it has, and what it uses.
+@derive(Eq)
+pub struct Places {
+    /// What a person writes: `machine.toml`.
+    config: str
+    /// The jobs, the service's own log and its socket.
+    state: str
+    /// What can be thrown away at any time.
+    cache: str
+}
+
+pub fn Places.usual() -> Places needs { std.sys.Env } {
+    if std.sys.Env.var(HOME_VARIABLE) is .Some(home) {
+        return Places { config: at(home, "config"), state: at(home, "state"), cache: at(home, "cache") }
+    }
+    Places {
+        config: usual_place("XDG_CONFIG_HOME", ".config"),
+        state: usual_place("XDG_STATE_HOME", ".local/state"),
+        cache: usual_place("XDG_CACHE_HOME", ".cache"),
+    }
+}
+
+/// The folder a variable names, or the usual one in the home folder.
+pub fn named_or(variable: str, usual: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(variable) is .Some(path) { if path.starts_with("/") { return path.clone() } }
+    at(std.sys.Env.var("HOME") ?? "", usual)
+}
+
+priv fn usual_place(variable: str, usual: str) -> str needs { std.sys.Env } { at(named_or(variable, usual), "offload") }
+
+pub fn Places.socket(places: Places) -> str { at(places.state, "service.sock") }
+
+pub fn Places.lock(places: Places) -> str { at(places.state, "service.lock") }
+
+pub fn Places.log(places: Places) -> str { at(places.state, "service.log") }
+
+/// Says which program was installed as the service, when one was.
+pub fn Places.installed(places: Places) -> str { at(places.state, "installed") }
+
+/// Where jobs wait to choose a machine.
+pub fn Places.choosing(places: Places) -> str { at(places.state, "choosing.lock") }
+
+pub fn Places.jobs(places: Places) -> str { at(places.state, "jobs") }
+
+/// Where builds wait for each other.
+pub fn Places.turns(places: Places) -> str { at(places.cache, "turns") }
+
+/// The files of projects.
+pub fn Places.files(places: Places) -> str { at(places.cache, "files") }
+
+/// Notes of when an environment was used.
+pub fn Places.environments(places: Places) -> str { at(places.cache, "environments") }
+
+pub fn Places.machine_config(places: Places) -> str { at(places.config, "machine.toml") }

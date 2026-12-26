@@ -1,0 +1,96 @@
+namespace offload
+
+/// How much of a command is shown.
+const COMMAND_WIDTH: u64 = 60
+
+/// The jobs, as a table.
+pub fn list(here: Here, on: Option<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    let machines = jobs_on(here, on)?
+    // Where a job is, only says something when there is more than one place.
+    let is_only_here = machines.len() == 1 && machines[0].machine == .Own
+    let now = now_seconds()
+    let jobs: Vec<(u64, Vec<str>)> = []
+    for found in machines {
+        for job in found.jobs {
+            let row: Vec<str> = [job.summary.id.clone()]
+            if !is_only_here { row.push(found.machine.name()) }
+            row.append_cloned(about(job, now))
+            jobs.push((job.summary.asked, row))
+        }
+    }
+    jobs.sort_by { a, b => a.0.cmp(b.0) }
+    if jobs.is_empty() { show([["no jobs"]])? } else { show([job.1.clone() for job in jobs])? }
+}
+
+/// How a job stands, how old it is, and what it is.
+priv fn about(job: Listed, now: u64) -> Vec<str> {
+    let stands = match job.stands {
+        .Now(.Waiting) => "waiting"
+        .Now(.Preparing) => "preparing"
+        .Now(.Running) => "running"
+        .Over(.Exited(code)) => "exit $code"
+        .Over(.Stopped) => "stopped"
+        .Over(.Failed(_)) => "failed"
+        .Over(.Lost) => "lost"
+    }
+    let summary = job.summary
+    let command = std.text.join(summary.command, " ").replace("\n", " ")
+    if width_of(command) > COMMAND_WIDTH { command = "${first_of(command, COMMAND_WIDTH)}…" }
+    [stands, age(now.saturating_sub(summary.asked)), summary.project.clone(), command]
+}
+
+pub fn age(seconds: u64) -> str {
+    if seconds < 60 { "${seconds}s" } else if seconds < 3600 { "${seconds / 60}m" } else { "${seconds / 3600}h" }
+}
+
+/// Whether a character begins at this byte.
+priv fn is_begin(byte: u8) -> bool { byte & 0xc0 != 0x80 }
+
+/// How many characters there are.
+pub fn width_of(text: str) -> u64 {
+    let width: u64 = 0
+    for i in 0..text.len() { if is_begin(text.byte(i)) { width += 1 } }
+    width
+}
+
+/// So many of the characters of a text.
+pub fn first_of(text: str, most: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if !is_begin(text.byte(i)) { continue }
+        if seen == most { return text[0..i].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+/// Columns as wide as what is in them. What is last in its row can be longer.
+pub fn table(rows: Vec<Vec<str>>) -> Vec<str> {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            if i + 1 < row.len() { widths[i] = std.num.max(widths[i], width_of(row[i])) }
+        }
+    }
+    let lines: Vec<str> = []
+    for row in rows {
+        let line = ""
+        for i in 0..row.len() {
+            if i > 0 { line.push("  ") }
+            line.push(row[i])
+            if i + 1 < row.len() { line.push(std.text.repeat(" ", widths[i] - width_of(row[i]))) }
+        }
+        lines.push(line.trim_end().clone())
+    }
+    lines
+}
+
+/// Print a table. That nobody reads it is no failure.
+pub fn show(rows: Vec<Vec<str>>) needs { std.sys.Stdio } fails { Failure } {
+    let text = ""
+    for line in table(rows) { text.push("$line\n") }
+    let _ = doing("it could not be shown", try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)))?
+}

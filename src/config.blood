@@ -1,0 +1,116 @@
+namespace offload
+
+/// What a project says of its jobs.
+pub const CONFIG_FILE: str = "offload.toml"
+/// Used without being named. The project's own `Dockerfile` is not: it is mostly for shipping it.
+pub const DEFAULT_DOCKERFILE: str = "offload.Dockerfile"
+
+/// The file, as written.
+pub struct ConfigFile {
+    image: Option<str> = .None
+    dockerfile: Option<str> = .None
+    arch: Option<str> = .None
+    setup: Option<Setup> = .None
+    files: Files = Files {}
+}
+
+@derive(Eq, Show)
+pub struct Setup { run: str, files: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub struct Files { include: Vec<str> = [], exclude: Vec<str> = [] }
+
+/// What a job runs in.
+@derive(Eq, Show)
+pub enum Environment {
+    /// Relative to the project.
+    Dockerfile { path: str }
+    Image { image: str, setup: Option<Setup> }
+}
+
+@derive(Eq, Show)
+pub struct Config { environment: Environment, arch: Option<str>, files: Files }
+
+/// What the command line says instead of the file.
+pub enum Asked { Nothing, Image { image: str }, Dockerfile { path: str } }
+
+@derive(Eq)
+pub enum Problem {
+    NoEnvironment
+    BothEnvironments
+    SetupWithoutImage
+    Outside { path: str }
+}
+
+impl Show for Problem {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .NoEnvironment => "nothing says what to run in: add an $DEFAULT_DOCKERFILE, an image in $CONFIG_FILE, or --image"
+            .BothEnvironments => "$CONFIG_FILE names both an image and a dockerfile: choose one"
+            .SetupWithoutImage => "[setup] in $CONFIG_FILE goes with an image: in a Dockerfile, write it as a step"
+            .Outside(path) => "$path: name a path inside the project"
+        })
+    }
+}
+
+/// Why a TOML file cannot be used.
+@derive(Eq)
+pub struct Unreadable { problem: str }
+
+impl Show for Unreadable {
+    fn show(x: Self, mut s: str) { s.push(x.problem) }
+}
+
+pub fn parse_config(text: str) -> ConfigFile fails { Unreadable } {
+    let table = Table { of: "", value: parse_toml(text)? }
+    table.only(["image", "dockerfile", "arch", "setup", "files"])?
+    let config = ConfigFile { image: table.text("image")?, dockerfile: table.text("dockerfile")?, arch: table.text("arch")? }
+    if table.table("setup")? is .Some(setup) {
+        setup.only(["run", "files"])?
+        let .Some(run) = setup.text("run")? else { fail Unreadable { problem: "[setup] needs a run" } }
+        config.setup = .Some(Setup { run, files: setup.texts("files")? })
+    }
+    if table.table("files")? is .Some(files) {
+        files.only(["include", "exclude"])?
+        config.files = Files { include: files.texts("include")?, exclude: files.texts("exclude")? }
+    }
+    config
+}
+
+/// The path without `./` in it, so that it compares with a listed one.
+priv fn plain_inside(path: str) -> str fails { Problem } {
+    if !is_inside(path) { fail Problem.Outside(path.clone()) }
+    plain(path)
+}
+
+priv fn all_plain(paths: Vec<str>) -> Vec<str> fails { Problem } {
+    let all: Vec<str> = []
+    for path in paths { all.push(plain_inside(path)?) }
+    all
+}
+
+pub fn resolve(file: ConfigFile, asked: Asked, has_default_dockerfile: bool) -> Config fails { Problem } {
+    let setup: Option<Setup> = .None
+    if file.setup is .Some(s) { setup = .Some(Setup { run: s.run.clone(), files: all_plain(s.files)? }) }
+    if file.image is .Some(_) && file.dockerfile is .Some(_) { fail Problem.BothEnvironments }
+    let environment: Environment = match asked {
+        .Dockerfile(path) => .Dockerfile(path.clone())
+        // The steps that are the project's are in its Dockerfile, which is not used now.
+        .Image(image) => .Image { image: image.clone(), setup: if file.dockerfile is .Some(_) { .None } else { setup } }
+        .Nothing => {
+            if file.image is .Some(image) {
+                .Image { image: image.clone(), setup }
+            } else {
+                if setup is .Some(_) { fail Problem.SetupWithoutImage }
+                if file.dockerfile is .Some(path) { .Dockerfile(path.clone()) }
+                else if has_default_dockerfile { .Dockerfile(DEFAULT_DOCKERFILE) }
+                else { fail Problem.NoEnvironment }
+            }
+        }
+    }
+    Config {
+        environment,
+        arch: file.arch.clone(),
+        files: Files { include: all_plain(file.files.include)?, exclude: all_plain(file.files.exclude)? },
+    }
+}

@@ -1,0 +1,48 @@
+namespace offload
+
+// `offload`: run a command in a container, with the files of the project you are in. See `DESIGN.md`.
+//
+// A caller (`run`, `follow`, `list`) and the service (`service`, `job`) are one program that talks to itself (`wire`):
+// the caller says what the job is, and the service runs it.
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Signals, std.sys.Poll } {
+    // That nobody reads any more is told by the write, and is no reason to be ended.
+    std.sys.Process.ignore_sigpipe()
+    provide { std.os.Libc, Sockets, Local.Live } {
+        let typed = try cli.parse_self<Typed>()
+        match typed {
+            .Err(usage) => cli.report(usage.clone())
+            .Ok(command) => {
+                try { obey(Here.read(), command)? } catch {
+                    failure => {
+                        say("$failure")
+                        OWN_FAILURE
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn obey(here: Here, command: Typed) -> u8
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random,
+        std.sys.Threads, std.sys.Signals, std.sys.Poll, Sockets, Local,
+    }
+    fails { Failure }
+{
+    match command {
+        .Run(args) => {
+            let words = command_of(args) catch { usage => return cli.report(usage) }
+            return run(here, args, move words)?
+        }
+        .List(on) => list(here, on)?
+        .Logs { job, on } => return logs(here, on, job)?
+        .Stop { job, on } => stop(here, machine_that_has(here, on, job)?, job)?
+        .Machines => show_machines(here)?
+        .Serve { install, uninstall } => {
+            if install { install_service(here)? } else if uninstall { uninstall_service(here)? } else { serve(here)? }
+        }
+    }
+    0
+}

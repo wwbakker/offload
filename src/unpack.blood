@@ -1,0 +1,190 @@
+namespace offload
+
+// Results come as an archive, from a machine that may not be one's own. So it is this side that sees to it that
+// nothing is written outside the folder for them, and that no link leads there.
+
+/// An archive on its way into a folder.
+pub linear struct Unpacking {
+    /// The folder of the job's results, which nothing gets out of.
+    root: str
+    /// Where in it this archive goes. A result of before may have made links there.
+    within: str
+    reader: tar.Reader
+    /// The file that is being written.
+    file: Option<std.os.Fd>
+    entry: tar.Header
+    /// Folders in `root` that are known to be real ones.
+    known: std.Set<str>
+    /// What they are to be at the end: until then there is still something to write in them.
+    folders: Vec<tar.Header>
+    /// Made last, so that nothing is written through one.
+    links: Vec<tar.Header>
+}
+
+pub fn Unpacking.into(root: str, within: str) -> Unpacking needs { std.sys.Fs } fails { Failure } {
+    let writing = "$root could not be written"
+    if !is_inside(within) { fail Failure.Refused("a result is for $within, outside the project") }
+    doing(writing, try std.sys.Fs.make_dir_all(folder_of(root)))?
+    if !doing(writing, try have_folder(root))? { fail Failure.Io { what: writing, problem: "it is no folder" } }
+    let unpacking = Unpacking {
+        root: root.clone(),
+        within: plain(within),
+        reader: tar.Reader.with_options(.raw()),
+        file: .None,
+        entry: .file("", 0),
+        known: std.Set.new(),
+        folders: [],
+        links: [],
+    }
+    let made = try unpacking.make_folder(unpacking.within.clone())
+    if made is .Err(failure) {
+        unpacking.drop()
+        fail move failure
+    }
+    unpacking
+}
+
+/// Have a folder, in one that is there. Answers whether it is a real one: a link would lead out.
+priv fn have_folder(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(found) => found.kind is .Dir
+        .Err(error) => {
+            if !(error.kind is .NotFound) { fail error.clone() }
+            std.sys.Fs.create_dir(path)?
+            true
+        }
+    }
+}
+
+/// Leave it where it is.
+pub fn Unpacking.drop(move unpacking: Unpacking) needs { std.sys.Fs } {
+    let Unpacking { file, .. } = move unpacking
+    if move file is .Some(file) { std.sys.Fs.close_quiet(move file) }
+}
+
+/// Unpack what comes next of it.
+pub fn Unpacking.add(mut unpacking: Unpacking, bytes: [u8]) needs { std.sys.Fs } fails { Failure } {
+    unpacking.reader.push(bytes)
+    loop {
+        match unpacking.reader.next() catch { error => fail unpacking.broken("$error") } {
+            .Entry(header) => unpacking.begin(header)?
+            .Data { at, len } => {
+                let part = unpacking.reader.buffer()[at..at + len]
+                if unpacking.file is .Some(file) { unpacking.written(try std.sys.Fs.write_all(file, part))? }
+            }
+            .EntryEnd => unpacking.end_file()?
+            .NeedMore | .End => return
+        }
+    }
+}
+
+priv fn Unpacking.broken(unpacking: Unpacking, problem: str) -> Failure {
+    .Io { what: "${unpacking.root} could not be written", problem: problem.clone() }
+}
+
+/// What came of writing something.
+priv fn Unpacking.written(unpacking: Unpacking, result: Result<(), std.sys.IoError>) fails { Failure } {
+    if result is .Err(error) { fail Failure.Io { what: "${at(unpacking.root, unpacking.entry.path)} could not be written", problem: "${error.kind}" } }
+}
+
+priv fn Unpacking.begin(mut unpacking: Unpacking, header: tar.Header) needs { std.sys.Fs } fails { Failure } {
+    let entry = header.clone()
+    if !is_inside(entry.path) {
+        fail Failure.Refused("a result is for ${entry.path}, outside the folder for it")
+    }
+    let is_whole = plain(entry.path) == ""
+    if is_whole && !(entry.kind is .Directory) { fail unpacking.broken("a result has no name") }
+    entry.path = plain(at(unpacking.within, entry.path))
+    unpacking.entry = entry.clone()
+    match entry.kind {
+        .Directory => {
+            unpacking.make_folder(entry.path)?
+            if !is_whole { unpacking.folders.push(entry) }
+        }
+        .Symlink => unpacking.links.push(entry)
+        .Hardlink => {
+            let first = plain(at(unpacking.within, entry.link))
+            if !is_a_place(entry.link) { fail Failure.Refused("a result is a link to ${entry.link}, outside the folder for it") }
+            unpacking.make_folder(folder_of(first))?
+            let from = at(unpacking.root, first)
+            let found = try std.sys.Fs.lstat(from)
+            if !(found is .Ok(found) && found.kind is .File) { fail unpacking.broken("$first is linked to, and is no file") }
+            unpacking.make_way(entry.path)?
+            let to = at(unpacking.root, entry.path)
+            unpacking.written(try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to)))?
+        }
+        .Regular => {
+            unpacking.make_way(entry.path)?
+            let opened = try std.sys.Fs.open(at(unpacking.root, entry.path), .CreateNew)
+            match move opened {
+                .Ok(file) => {
+                    if move std.mem.replace(mut unpacking.file, .Some(move file)) is .Some(last) { std.sys.Fs.close_quiet(move last) }
+                }
+                .Err(error) => unpacking.written(.Err(error.clone()))?
+            }
+        }
+    }
+}
+
+priv fn time_of(header: tar.Header) -> std.sys.FileTime {
+    let seconds = std.num.clamp(header.mtime, 0, MOST_SECONDS.to_i64())
+    .At(std.time.Timestamp { ns: seconds * NS_PER_SECOND.to_i64() + header.mtime_nsec.to_i64() })
+}
+
+priv fn Unpacking.end_file(mut unpacking: Unpacking) needs { std.sys.Fs } fails { Failure } {
+    let mode = unpacking.entry.mode & 0o777
+    let time = time_of(unpacking.entry)
+    if unpacking.file is .Some(file) {
+        unpacking.written(try { std.sys.set_file_mode(file, mode)?; std.sys.Fs.set_times_fd(file, .Omit, time)? })?
+    }
+    if move unpacking.file.take() is .Some(file) { std.sys.Fs.close_quiet(move file) }
+}
+
+/// Have a folder and those it is in, in `root`, each a real one: a link would lead out.
+priv fn Unpacking.make_folder(mut unpacking: Unpacking, path: str) needs { std.sys.Fs } fails { Failure } {
+    if path == "" || unpacking.known.contains(path) { return }
+    let folders = folders_of(path)
+    folders.reverse()
+    folders.push(path.clone())
+    for folder in folders {
+        if unpacking.known.contains(folder) { continue }
+        let had = try have_folder(at(unpacking.root, folder))
+        match had {
+            .Ok(is_real) => if !is_real { fail unpacking.broken("$folder is in the way: it is no folder") }
+            .Err(error) => unpacking.written(.Err(error.clone()))?
+        }
+        let _ = unpacking.known.insert(folder.clone())
+    }
+}
+
+/// Have nothing where a file or link is to be, and the folder for it. What was there is of an earlier time.
+priv fn Unpacking.make_way(mut unpacking: Unpacking, path: str) needs { std.sys.Fs } fails { Failure } {
+    unpacking.make_folder(folder_of(path))?
+    let removed = try std.sys.Fs.remove(at(unpacking.root, path))
+    if removed is .Err(error) { if !(error.kind is .NotFound) { unpacking.written(.Err(error.clone()))? } }
+}
+
+/// Finish it. Fails when it was cut off.
+pub fn Unpacking.finish(mut unpacking: Unpacking) needs { std.sys.Fs } fails { Failure } {
+    unpacking.reader.expect_end() catch { error => fail unpacking.broken("$error") }
+    let links = unpacking.links.clone()
+    for link in links {
+        unpacking.entry = link.clone()
+        unpacking.make_way(link.path)?
+        unpacking.written(try std.sys.Fs.symlink(link.link, at(unpacking.root, link.path)))?
+    }
+    // The innermost first: one that may not be written in may not be changed in either.
+    let folders = unpacking.folders.clone()
+    folders.sort_by { a, b => b.path.cmp(a.path) }
+    for folder in folders {
+        unpacking.entry = folder.clone()
+        unpacking.written(try set_folder(at(unpacking.root, folder.path), folder.mode & 0o777, time_of(folder)))?
+    }
+}
+
+priv fn set_folder(path: str, mode: u32, time: std.sys.FileTime) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move folder)
+    std.sys.set_file_mode(folder, mode)?
+    std.sys.Fs.set_times_fd(folder, .Omit, time)?
+}

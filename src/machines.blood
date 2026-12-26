@@ -1,0 +1,177 @@
+namespace offload
+
+// The machines there are: this one, and those that Tailscale knows.
+
+/// Also a name for this machine, whatever it is called.
+const HERE: str = "here"
+const CHOOSING_WAIT_NS: u64 = 10_000_000_000
+
+priv fn machine_of(peer: Peer) -> Machine {
+    .There { name: peer.name.clone(), address: std.sys.SocketAddr.from_ip(peer.address, PORT) }
+}
+
+pub fn Machine.name(machine: Machine) -> str {
+    match machine { .Own => HERE, .There { name, .. } => name.clone() }
+}
+
+priv fn is_same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// This machine first, and then the others that may be given work without being asked for by name.
+priv fn all_machines(here: Here, net: Option<Tailnet>) -> Vec<Machine> needs { std.sys.Fs, std.sys.Stdio } {
+    let also = MachineConfig.read(here.places).also_use
+    let machines: Vec<Machine> = [.Own]
+    if net is .Some(net) {
+        for peer in net.peers {
+            let is_named = also.any({ name => is_same(name, peer.name) })
+            if peer.is_own || is_named { machines.push(machine_of(peer)) }
+        }
+    }
+    machines
+}
+
+/// The machine with this name. Being asked for, it can be anybody's.
+pub fn machine_named(here: Here, name: str) -> Machine needs { std.sys.Process } fails { Failure } {
+    if is_same(name, HERE) { return .Own }
+    let .Some(net) = read_tailnet(here) else {
+        fail Failure.Refused("$name cannot be found: Tailscale does not run here")
+    }
+    if is_same(name, net.name) { return .Own }
+    for peer in net.peers { if is_same(name, peer.name) { return machine_of(peer) } }
+    let names = [peer.name.clone() for peer in net.peers]
+    fail Failure.Refused("$name is not online. There is: here, ${std.text.join(names, ", ")}")
+}
+
+priv struct Question { here: Here, machine: Machine, request: Request }
+
+/// Ask all of them at the same time. Each answers by itself, or not.
+priv fn ask_all<T: std.Json + std.Portable>(here: Here, machines: Vec<Machine>, request: Request) -> Vec<Result<T, Failure>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local }
+{
+    let asked: Vec<Option<std.sys.Thread<Result<T, Failure>>>> = []
+    for machine in machines {
+        let question = Question { here: here.clone(), machine: machine.clone(), request: request.clone() }
+        let thread = std.sys.Thread.spawn(question, { move question => try ask<T>(question.here, question.machine, question.request) })
+        asked.push((move thread).ok())
+    }
+    let answers: Vec<Result<T, Failure>> = []
+    for one in move asked {
+        match move one {
+            .Some(thread) => answers.push(std.sys.Thread.join(move thread))
+            .None => answers.push(.Err(Failure.Refused("it could not be asked")))
+        }
+    }
+    answers
+}
+
+/// Held by a job while it chooses, and until the machine it chose counts it. Those that start together would
+/// otherwise all see the same free slot.
+priv fn wait_to_choose(places: Places) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    let opened = try {
+        std.sys.Fs.make_dir_all(places.state)?
+        std.sys.Fs.open(places.choosing(), .Truncate)?
+    }
+    let .Ok(lock) = move opened else { return .None }
+    let since = std.sys.Clock.now()
+    loop {
+        let locked = try try_lock(lock)
+        if locked is .Ok(true) { return .Some(move lock) }
+        // It is only to choose better: a job does not wait for it for long.
+        if locked is .Err(_) || std.sys.Clock.now().saturating_sub(since) > CHOOSING_WAIT_NS { break }
+        sleep_ms(10)
+    }
+    std.sys.Fs.close_quiet(move lock)
+    .None
+}
+
+/// The machine for a job, and what to hold until it counts the job there.
+pub linear struct Picked { machine: Machine, choosing: Option<std.os.Fd> }
+
+/// Let another job choose.
+pub fn let_choose(move choosing: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move choosing is .Some(lock) { std.sys.Fs.close_quiet(move lock) }
+}
+
+/// The machine for a job: the one that was asked for, or else the best.
+pub fn pick(here: Here, on: Option<str>, spec: Spec) -> Picked
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    if on is .Some(name) { return Picked { machine: machine_named(here, name)?, choosing: .None } }
+    let machines = all_machines(here, read_tailnet(here))
+    if machines.len() == 1 { return Picked { machine: .Own, choosing: .None } }
+    let choosing = wait_to_choose(here.places)
+    // One that does not answer takes no jobs. It can well have no offload.
+    let offers = [match answer { .Ok(offer) => offer.clone(), .Err(failure) => Offer.none("$failure") }
+        for answer in ask_all<Offer>(here, machines, .Offer(name_of_environment(spec.environment)))]
+    // When none can, this one says why not, or can do it after all, more slowly: another architecture, say.
+    let chosen = choose(offers, spec.arch) ?? 0
+    Picked { machine: machines[chosen].clone(), choosing: move choosing }
+}
+
+pub struct Found { machine: Machine, jobs: Vec<Listed> }
+
+/// The jobs of each machine that answers.
+pub fn jobs_on(here: Here, on: Option<str>) -> Vec<Found>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    let machines: Vec<Machine> = if on is .Some(name) { [machine_named(here, name)?] } else { all_machines(here, read_tailnet(here)) }
+    let answers = ask_all<Vec<Listed>>(here, machines, .List)
+    let found: Vec<Found> = []
+    for i in 0..machines.len() {
+        match answers[i] {
+            .Ok(jobs) => found.push(Found { machine: machines[i].clone(), jobs: jobs.clone() })
+            .Err(failure) => if !(on is .None) || machines[i] == .Own { fail failure.clone() }
+        }
+    }
+    found
+}
+
+/// Where a job is, when that was not said.
+pub fn machine_that_has(here: Here, on: Option<str>, id: str) -> Machine
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    if on is .Some(name) { return machine_named(here, name)? }
+    // Mostly it is here, and then no other needs to be asked.
+    if has_job(ask<Vec<Listed>>(here, .Own, .List)?, id) { return .Own }
+    for found in jobs_on(here, .None)? { if has_job(found.jobs, id) { return found.machine.clone() } }
+    fail Failure.Refused("there is no job $id")
+}
+
+priv fn has_job(jobs: Vec<Listed>, id: str) -> bool { jobs.any { job => job.summary.id == id } }
+
+/// Show what each machine offers.
+pub fn show_machines(here: Here)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    let net = read_tailnet(here)
+    if net is .None { say("Tailscale does not run here, so there is only this machine") }
+    let machines = all_machines(here, net)
+    let offers = ask_all<Offer>(here, machines, .Offer(""))
+    show([row_of(machines[i], offers[i]) for i in 0..machines.len()])?
+}
+
+pub fn row_of(machine: Machine, offer: Result<Offer, Failure>) -> Vec<str> {
+    let name = machine.name()
+    match offer {
+        .Ok(offer) => {
+            if offer.problem is .Some(problem) {
+                let first = problem.lines().get_view(0) ?? ""
+                return [name, if first.ends_with(":") { first[0..first.len() - 1].clone() } else { first.to_owned() }]
+            }
+            if offer.slots == 0 { return [name, "takes no jobs"] }
+            let load = std.text.fmt_f32_fixed(offer.load * 100.0, 0)
+            [
+                name,
+                "${offer.slots.saturating_sub(offer.jobs)} of ${offer.slots} slots free",
+                "${offer.jobs.saturating_sub(offer.slots)} waiting",
+                "load $load%",
+                offer.arch.clone(),
+            ]
+        }
+        .Err(.Io { .. }) => [name, "does not answer"]
+        .Err(failure) => {
+            let said = "$failure"
+            let problem = if said.starts_with("$name: ") { said[name.len() + 2..].clone() } else { said }
+            [name, problem]
+        }
+    }
+}

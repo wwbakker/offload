@@ -1,0 +1,41 @@
+namespace offload
+
+test "what is sent is received, and a link that ends is known" {
+    provide { std.sys.Host, Sockets } {
+        let (a, b) = std.sys.Unix.pair()?
+        let near = Link.over(move a)
+        let far = Link.over(move b)
+        let sent = try near.send(Hello { protocol: 2 })
+        let hello = try far.receive<Hello>()
+        let answered = try far.send(Hello { protocol: 3 })
+        far.close()
+        let answer = try near.receive<Hello>()
+        let end = try near.next()
+        near.close()
+        assert sent is .Ok(_) && answered is .Ok(_)
+        assert hello is .Ok(hello) && hello.protocol == 2
+        assert answer is .Ok(answer) && answer.protocol == 3
+        assert end is .Ok(.None)
+    }
+}
+
+test "who calls is known, and who is silent is not waited for" {
+    provide { std.sys.Host, Sockets } {
+        let listener = std.sys.Net.listen(.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let caller = std.sys.Net.connect(.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move caller)
+        let own_port = std.sys.Net.local_port(caller)?
+        let heard = std.sys.Net.accept(listener)?
+        let from = try peer_of(heard)
+        let kept = try keep_alive(heard)
+        let limited = try wait_at_most(heard, 1)
+        let link = Link.over(move heard)
+        let silent = try link.receive<Hello>()
+        link.close()
+        assert from is .Ok(from) && from == std.sys.SocketAddr.localhost(own_port)
+        assert kept is .Ok(_) && limited is .Ok(_)
+        assert silent is .Err(.Io(_))
+    }
+}

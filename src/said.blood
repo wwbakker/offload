@@ -1,0 +1,106 @@
+namespace offload
+
+// JSON shapes the derive does not write as the Rust version of offload does: {"Name": value}, a pair, and null.
+
+priv fn bad_at(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found }
+}
+
+priv fn take_token(bytes: [u8], mut at: u64, wanted: std.json.Token, expected: str) fails { std.json.Bad } {
+    let start = at
+    let found = std.json.lex(bytes, mut at)
+    if found != wanted { fail bad_at(start, expected, found) }
+}
+
+pub fn put_tagged<T: std.Json>(mut out: [u8], mut at: u64, tag: str, value: T) {
+    std.json.put(mut out, mut at, "{\"")
+    std.json.put(mut out, mut at, tag)
+    std.json.put(mut out, mut at, "\":")
+    std.Json.to_json(value, mut out, mut at)
+    std.json.put(mut out, mut at, "}")
+}
+
+/// Which variant is written here.
+@derive(Eq)
+pub enum Tag {
+    /// Only its name.
+    Alone { name: str }
+    /// Its value comes next, and then the end of the object.
+    Before { name: str }
+}
+
+pub fn take_tag(bytes: [u8], mut at: u64, depth: u64) -> Tag fails { std.json.Bad } {
+    if depth >= std.json.MAX_DEPTH { fail bad_at(at, "less nesting", .Open) }
+    let start = std.json.skip_ws(bytes, at)
+    if start < bytes.len() && bytes[start] == '"' { return .Alone(std.json.get_str(bytes, mut at)?) }
+    take_token(bytes, mut at, .Open, "a name, or an object with one")?
+    let name = std.json.get_str(bytes, mut at)?
+    take_token(bytes, mut at, .Colon, "`:`")?
+    .Before(name)
+}
+
+pub fn take_value<T: std.Json>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } {
+    let value: T = std.Json.from_json_at(bytes, mut at, depth + 1)?
+    take_token(bytes, mut at, .Close, "`}`")?
+    value
+}
+
+pub fn unknown_tag(at: u64, expected: str) -> std.json.Bad { bad_at(at, expected, .Str) }
+
+pub fn missing(expected: str) -> std.json.Bad { bad_at(0, expected, .Missing) }
+
+/// An answer, or why there is none.
+@derive(Eq)
+pub enum Reply<T> { Ok(T), Err(str) }
+
+impl<T: std.Json> std.Json for Reply<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Ok(value) => put_tagged(mut out, mut at, "Ok", value)
+            .Err(why) => put_tagged(mut out, mut at, "Err", why)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Reply<T> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Reply<T> fails { std.json.Bad } {
+        let start = at
+        match take_tag(bytes, mut at, depth)? {
+            .Before("Ok") => .Ok(take_value<T>(bytes, mut at, depth)?)
+            .Before("Err") => .Err(take_value<str>(bytes, mut at, depth)?)
+            _ => fail unknown_tag(start, "Ok or Err")
+        }
+    }
+    fn absent() -> Reply<T> fails { std.json.Bad } { fail missing("an answer") }
+}
+
+/// Said when there is nothing more to it than that it is said: `null`.
+@derive(Eq, Copy)
+pub struct Nothing {}
+
+impl std.Json for Nothing {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { let _ = x; std.json.put(mut out, mut at, "null") }
+    fn from_json(bytes: [u8], mut at: u64) -> Nothing fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Nothing fails { std.json.Bad } {
+        take_token(bytes, mut at, .Null, "null")?
+        Nothing {}
+    }
+    fn absent() -> Nothing fails { std.json.Bad } { fail missing("null") }
+}
+
+/// A variable of the job's environment, written as a pair.
+@derive(Eq)
+pub struct Variable { name: str, value: str }
+
+impl std.Json for Variable {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let pair: Vec<str> = [x.name.clone(), x.value.clone()]
+        std.Json.to_json(pair, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Variable fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Variable fails { std.json.Bad } {
+        let start = at
+        let pair: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
+        if pair.len() != 2 { fail bad_at(start, "a name and a value", .OpenList) }
+        Variable { name: pair[0].clone(), value: pair[1].clone() }
+    }
+    fn absent() -> Variable fails { std.json.Bad } { fail missing("a name and a value") }
+}

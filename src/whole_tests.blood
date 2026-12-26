@@ -1,0 +1,734 @@
+namespace offload
+
+// The program itself, with real containers. It is `./offload`, so `blood build` goes first; OFFLOAD_TESTED names
+// another. Where no podman or docker answers these fail: `blood test --skip-tag containers` leaves them out, and
+// `--skip-tag program` all that need the program.
+//
+// A failed `assert` ends a test at once, without its `defer`s. So what is tested is in functions that fail, and a
+// test looks at what came of it after its service was ended.
+
+const IMAGE: str = "docker.io/library/alpine:3"
+/// A job that says `up` and goes on until it is stopped, or the file `/tmp/go` is in it.
+const LASTS: str = "trap 'echo ending; exit 0' TERM; echo up; while [ ! -e /tmp/go ]; do sleep 0.1; done; echo went on; exit 4"
+
+/// What did not hold.
+@derive(Eq, Show)
+struct Wrong { what: str }
+
+/// What did not hold, or nothing: an `assert` shows the texts it compares.
+priv fn outcome_of(went: Result<(), Wrong>) -> str { if went is .Err(wrong) { wrong.what.clone() } else { "" } }
+
+priv fn expect(holds: bool, what: str) fails { Wrong } { if !holds { fail Wrong { what: what.clone() } } }
+
+priv fn fine<T: ?Discard, E: Show>(what: str, move result: Result<T, E>) -> T fails { Wrong } {
+    match move result { .Ok(value) => move value, .Err(error) => fail Wrong { what: "$what: $error" } }
+}
+
+/// The user's environment, and what this test adds to it.
+struct Setting { program: str, runtime: str, variables: Vec<str> }
+
+priv fn Setting.read() -> Setting needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let program = std.sys.Env.var("OFFLOAD_TESTED") ?? "${fine("the current folder", try current_folder())?}/offload"
+    expect(is_there(program), "$program is not there: build it first, with blood build")?
+    let variables = [text_in(one.key, one.value) for one in std.sys.Env.snapshot().entries_bytes()]
+    for runtime in ["podman", "docker"] {
+        let answer = try run_to_end(command(runtime, ["version", "--format", "{{.Server.Version}}"]))
+        if answer is .Ok(ran) { if ran.is_fine() { return Setting { program, runtime: runtime.clone(), variables } } }
+    }
+    Setting { program, runtime: "", variables }
+}
+
+/// A folder with these files. Straight in `/tmp`, as the path of a socket can only be some hundred bytes long.
+priv fn a_project(files: Vec<(str, str)>) -> std.test.TempDir needs { std.sys.Fs } fails { Wrong } {
+    let dir = fine("a project", try std.test.TempDir.new_in("/tmp", "o"))?
+    for (name, content) in files {
+        let path = at(dir.path(), name)
+        let written = try { std.sys.Fs.make_dir_all(folder_of(path))?; write_text(path, content)? }
+        if written is .Err(error) {
+            dir.close_quiet()
+            fail Wrong { what: "$name could not be written: ${error.kind}" }
+        }
+    }
+    dir
+}
+
+/// A service of the test's own, which is started by the first job and ends with the test.
+linear struct Machinery { home: std.test.TempDir, setting: Setting }
+
+fn Machinery.new(slots: u64) -> Machinery needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let setting = Setting.read()?
+    expect(setting.runtime != "", "no podman or docker answers: --skip-tag containers leaves these tests out")?
+    build_what_is_shared(setting)?
+    Machinery.without_jobs(slots)?
+}
+
+/// One that does not need to run any.
+fn Machinery.without_jobs(slots: u64) -> Machinery needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let setting = Setting.read()?
+    Machinery { home: a_project([("config/machine.toml", "slots = $slots")])?, setting }
+}
+
+/// What the environments here have in common is there before any test. Built for several at the same time it is there
+/// more than once, and Podman then builds what comes after it once more: see the limits in the design.
+priv fn build_what_is_shared(setting: Setting) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let place = at(std.sys.Env.var("TMPDIR") ?? "/tmp", "offload-tests.lock")
+    let lock = fine(place, try std.sys.Fs.open(place, .Append))?
+    defer std.sys.Fs.close_quiet(move lock)
+    fine(place, try std.sys.Fs.lock(lock, .Exclusive))?
+    let dir = a_project([("Dockerfile", "FROM $IMAGE\nWORKDIR /work\n")])?
+    defer dir.close_quiet()
+    let built = fine("the image", try run_to_end(command(setting.runtime, ["build", "--quiet", dir.path()])))?
+    expect(built.is_fine(), built.errors)?
+}
+
+/// End the service, and take away all it had.
+fn Machinery.end(move machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try machinery.kill_service("-TERM")
+    let Machinery { home, .. } = move machinery
+    home.close_quiet()
+}
+
+fn Machinery.command(machinery: Machinery, dir: str, args: Vec<str>) -> std.sys.Command {
+    let asked = command(machinery.setting.program, args)
+    asked.cwd = dir.clone()
+    let home = machinery.home.path()
+    // Never the real network: a test must not give work to somebody's machines. There is none, or a pretended one.
+    asked.env = .Some(with_variable(with_variable(machinery.setting.variables, HOME_VARIABLE, home), TAILSCALE_VARIABLE, at(home, "tailscale")))
+    asked
+}
+
+fn Machinery.run(machinery: Machinery, dir: str, args: Vec<str>) -> std.sys.Command {
+    let all: Vec<str> = ["run"]
+    all.append_cloned(args)
+    machinery.command(dir, all)
+}
+
+fn Machinery.ran(machinery: Machinery, dir: str, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Wrong } {
+    fine("offload", try run_to_end(machinery.run(dir, args)))?
+}
+
+/// Start a job, and leave it to go on.
+fn Machinery.start(machinery: Machinery, dir: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { Wrong } {
+    fine("offload", try spawn(machinery.run(dir, args), .Null))?
+}
+
+fn Machinery.told(machinery: Machinery, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Wrong } {
+    fine("offload", try run_to_end(machinery.command(machinery.home.path(), args)))?
+}
+
+/// A job, as `list` says it.
+@derive(Eq, Show)
+struct Row { id: str, stands: str }
+
+fn Machinery.list(machinery: Machinery) -> Vec<Row> needs { std.sys.Process } fails { Wrong } {
+    let rows: Vec<Row> = []
+    for line in machinery.told(["list"])?.text().lines() {
+        let cells = [cell.trim() for cell in line.split("  ")]
+        if cells.len() > 2 { rows.push(Row { id: cells[0].clone(), stands: cells[1].clone() }) }
+    }
+    rows
+}
+
+/// The first job that stands so.
+fn Machinery.first(machinery: Machinery, stands: str) -> Option<str> needs { std.sys.Process } fails { Wrong } {
+    for row in machinery.list()? { if row.stands == stands { return .Some(row.id.clone()) } }
+    .None
+}
+
+fn Machinery.configure(machinery: Machinery, config: str) needs { std.sys.Fs } fails { Wrong } {
+    fine("machine.toml", try write_text(at(machinery.home.path(), "config/machine.toml"), config))?
+}
+
+fn Machinery.pid(machinery: Machinery) -> str needs { std.sys.Fs } {
+    (text_of(at(machinery.home.path(), "state/service.lock")) ?? "").trim()
+}
+
+fn Machinery.kill_service(machinery: Machinery, signal: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let pid = machinery.pid()
+    if pid == "" { return }
+    let _ = signal_to(signal, pid)?
+    for _ in 0..500 {
+        if !signal_to("-0", pid)? { return }
+        sleep_ms(50)
+    }
+    fail Wrong { what: "the service does not end" }
+}
+
+/// Send a signal. Answers whether there was something to have it.
+priv fn signal_to(signal: str, pid: str) -> bool needs { std.sys.Process } fails { Wrong } {
+    fine("kill", try run_to_end(command("kill", [signal.clone(), pid.clone()])))?.is_fine()
+}
+
+priv fn interrupt(job: std.sys.IoChild) needs { std.sys.Process } fails { Wrong } {
+    expect(signal_to("-INT", "${job.pid()}")?, "there was nothing to interrupt")?
+}
+
+/// The containers of a job.
+fn Machinery.containers(machinery: Machinery, id: str) -> str needs { std.sys.Process } fails { Wrong } {
+    fine("ps", try run_to_end(command(machinery.setting.runtime, ["ps", "-aq", "--filter", "name=offload-$id"])))?.text()
+}
+
+/// Wait until a job stands so, and answer which.
+fn Machinery.until(machinery: Machinery, stands: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Wrong } {
+    for _ in 0..500 {
+        if machinery.first(stands)? is .Some(id) { return id.clone() }
+        sleep_ms(50)
+    }
+    fail Wrong { what: "no job is $stands: ${machinery.list()?}" }
+}
+
+/// Wait for a program to end by itself, and answer what it said.
+priv fn ended(move job: std.sys.IoChild, when: str) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Wrong } {
+    for _ in 0..500 {
+        if !((try job.try_wait()) is .Ok(.None)) { return fine("offload", try finish(move job))? }
+        sleep_ms(50)
+    }
+    std.sys.IoChild.abort(move job)
+    fail Wrong { what: "it did not end: $when" }
+}
+
+/// The same, of one that may not have started.
+priv fn ended_if(move job: Result<std.sys.IoChild, Wrong>, when: str) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Wrong } {
+    match move job { .Ok(job) => ended(move job, when)?, .Err(wrong) => fail move wrong }
+}
+
+/// The same, after something that is to make it end. When that went wrong it is not waited for: that is what to say.
+priv fn ended_after<T>(before: Result<T, Wrong>, move job: std.sys.IoChild, when: str) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Wrong } {
+    if before is .Err(wrong) {
+        std.sys.IoChild.abort(move job)
+        fail wrong.clone()
+    }
+    ended(move job, when)?
+}
+
+priv fn code(ran: Ran) -> u64 { if ran.exit is .Code(code) { code.to_u64() } else { 999 } }
+
+priv fn heard_of(ran: Ran) -> str { "${ran.exit}\n${ran.text()}\n${ran.errors}" }
+
+/// Something different each time the tests run, so that nothing is left from the last.
+priv fn unique() -> str needs { std.sys.Random } fails { Wrong } { fine("random", try random_name())? }
+
+priv fn image_config(rest: str) -> str { "image = \"$IMAGE\"\n$rest" }
+
+priv fn a_job(script: str) -> Vec<str> { ["--image", IMAGE, "--", "sh", "-c", script.clone()] }
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "output and exit code are the command's own" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try own_output(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn own_output(machinery: Machinery) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let dir = a_project([("a", "from here")])?
+    defer dir.close_quiet()
+    let done = machinery.ran(dir.path(), a_job("cat a; echo wrong >&2; exit 7"))?
+    expect(code(done) == 7 && done.text() == "from here" && done.errors == "wrong", heard_of(done))?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "what a job writes is not seen here but for its results" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try only_results(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn only_results(machinery: Machinery) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let dir = a_project([("offload.toml", image_config("")), ("a", "before")])?
+    defer dir.close_quiet()
+    let script = "echo after > a; mkdir -p out/deep; echo result > out/deep/r; echo one > sole"
+    let done = machinery.ran(dir.path(), ["--out", "out/deep", "--out", "./sole", "--out", "nothing", "--", "sh", "-c", script])?
+    expect(done.is_fine() && done.errors.contains("--out nothing: the job left nothing there"), heard_of(done))?
+    expect(text_of(at(dir.path(), "a")) == .Some("before") && !is_there(at(dir.path(), "out")), "it wrote in the project")?
+    let results = at(dir.path(), RESULTS_DIR)
+    let job = at(results, machinery.list()?[0].id)
+    expect(text_of(at(job, "out/deep/r")) == .Some("result\n") && text_of(at(job, "sole")) == .Some("one\n"), "the results are not there")?
+    expect(text_of(at(results, ".gitignore")) == .Some("*\n"), "git sees the results")?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "setup runs again only when its own files change" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try setup_once(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn setup_once(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Wrong } {
+    let lock = unique()?
+    let config = image_config("[setup]\nrun = \"cat lock /proc/sys/kernel/random/uuid > made\"\nfiles = [\"lock\"]\n")
+    let dir = a_project([("offload.toml", config), ("lock", lock.clone()), ("source", "1")])?
+    defer dir.close_quiet()
+    let first = made_in(machinery, dir.path())?
+    fine("source", try write_text(at(dir.path(), "source"), "2"))?
+    // Written again with the same in it: only its time is another.
+    fine("lock", try write_text(at(dir.path(), "lock"), lock))?
+    expect(made_in(machinery, dir.path())? == first, "it ran again for nothing")?
+    fine("lock", try write_text(at(dir.path(), "lock"), "$lock changed"))?
+    expect(made_in(machinery, dir.path())? != first, "it did not run again")?
+}
+
+priv fn made_in(machinery: Machinery, dir: str) -> str needs { std.sys.Process } fails { Wrong } {
+    let done = machinery.ran(dir, ["--", "cat", "made"])?
+    expect(done.is_fine(), heard_of(done))?
+    done.text()
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "jobs that start together build their environment once" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try built_once(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn built_once(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Wrong } {
+    let setup = "sleep 1; echo ${unique()?} > made; cat /proc/sys/kernel/random/uuid >> made"
+    let config = image_config("[setup]\nrun = \"\"\"$setup\"\"\"\n")
+    let one = a_project([("offload.toml", config.clone())])?
+    defer one.close_quiet()
+    let two = a_project([("offload.toml", config.clone())])?
+    defer two.close_quiet()
+    let first = machinery.start(one.path(), ["--", "cat", "made"])?
+    let second = try machinery.start(two.path(), ["--", "cat", "made"])
+    let first_made = try ended(move first, "the first")
+    let second_made = try ended_if(move second, "the second")
+    let before = first_made?
+    let made = second_made?
+    expect(before.is_fine() && before.text() != "" && before.text() == made.text(), "${heard_of(before)}\n${heard_of(made)}")?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a Dockerfile says the place and the user, and does not see what is included" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try dockerfile_says(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn dockerfile_says(machinery: Machinery) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let dir = a_project([
+        ("offload.Dockerfile", "FROM $IMAGE\nRUN adduser -D -u 1234 someone\nWORKDIR /home/someone/app\nCOPY . /seen\nUSER someone\n"),
+        ("offload.toml", "[files]\ninclude = [\".secret\"]"),
+        (".secret", "s"),
+        ("sub/a", "x"),
+    ])?
+    defer dir.close_quiet()
+    let script = "pwd; id -u; cat ../.secret; echo; ls -A /seen; echo more >> a; touch ../new && cat a"
+    let done = machinery.ran(at(dir.path(), "sub"), ["--", "sh", "-c", script])?
+    expect(done.is_fine() && done.text() == "/home/someone/app/sub\n1234\ns\noffload.Dockerfile\noffload.toml\nsub\nxmore", heard_of(done))?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "what keeps a job from running is told apart from its own failure" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try told_apart(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn told_apart(machinery: Machinery) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let empty = a_project([("a", "")])?
+    defer empty.close_quiet()
+    let none = machinery.ran(empty.path(), ["--", "true"])?
+    expect(code(none) == 125 && none.errors.contains("nothing says what to run in"), heard_of(none))?
+    let dir = a_project([("offload.toml", image_config("[setup]\nrun = \"echo why it failed; exit 3\""))])?
+    defer dir.close_quiet()
+    let unbuilt = machinery.ran(dir.path(), ["--", "true"])?
+    expect(code(unbuilt) == 125 && unbuilt.errors.contains("why it failed"), heard_of(unbuilt))?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a Ctrl-C lets the job end by itself and leaves no container" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try interrupted(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn interrupted(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let job = machinery.start(dir.path(), a_job(LASTS))?
+    let told = try {
+        let id = machinery.until("running")?
+        // Up to the trap.
+        sleep_ms(500)
+        interrupt(job)?
+        id
+    }
+    let done = ended_after(told, move job, "after a Ctrl-C")?
+    let id = told?
+    expect(code(done) == 130 && done.text() == "up\nending", heard_of(done))?
+    expect(machinery.list()? == [Row { id: id.clone(), stands: "stopped" }], "it is not known as stopped")?
+    expect(machinery.containers(id)? == "", "its container is left")?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a job goes on without its caller, and can be picked up" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try picked_up(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn picked_up(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let caller = machinery.start(dir.path(), ["--image", IMAGE, "--out", "result", "--", "sh", "-c", "echo kept > result; $LASTS"])?
+    let runs = try machinery.until("running")
+    // It is killed, as when a terminal is closed.
+    std.sys.IoChild.abort(move caller)
+    let id = runs?
+    let follower = fine("logs", try spawn(machinery.command(dir.path(), ["logs", id.clone()]), .Null))?
+    let is_told = false
+    for _ in 0..100 {
+        let answer = try run_to_end(command(machinery.setting.runtime, ["exec", "offload-$id", "touch", "/tmp/go"]))
+        if answer is .Ok(ran) { if ran.is_fine() { is_told = true; break } }
+        sleep_ms(100)
+    }
+    let done = ended(move follower, "told so: $is_told")?
+    expect(code(done) == 4 && done.text() == "up\nwent on", heard_of(done))?
+    expect(text_of(at(dir.path(), "$RESULTS_DIR/$id/result")) == .Some("kept\n"), "its result is not there")?
+    expect(machinery.told(["logs", id.clone()])?.text() == done.text(), "it is not said again after it ended")?
+    expect(code(machinery.told(["logs", "nosuch"])?) == 125, "there is a job that is not")?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "jobs wait for a slot, and one that waits can be stopped" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(1)?
+        let went = try in_turn(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn in_turn(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let first = machinery.start(dir.path(), a_job(LASTS))?
+    let runs = try machinery.until("running")
+    let waits = try machinery.start(dir.path(), a_job("echo never"))
+    let next = try machinery.until("waiting")
+    let last = try machinery.start(dir.path(), a_job("echo last"))
+    let stopped = try {
+        for _ in 0..500 { if machinery.list()?.len() == 3 { break }; sleep_ms(50) }
+        let states = [row.stands.clone() for row in machinery.list()? if row.stands == "waiting"]
+        expect(states.len() == 2, "${machinery.list()?}")?
+        if next is .Ok(id) { expect(machinery.told(["stop", id.clone()])?.is_fine(), "it is not stopped")? }
+    }
+    // All are waited for, whatever went wrong.
+    let never = try ended_if(move waits, "stopped while it waited")
+    if runs is .Ok(id) { let _ = try machinery.told(["stop", id.clone()]) }
+    let once = try ended(move first, "stopped")
+    let done = try ended_if(move last, "as there is room")
+    stopped?
+    let never = never?
+    expect(code(never) == 130 && never.text() == "" && never.errors.contains(next?), heard_of(never))?
+    expect(code(once?) == 130, "the first was not stopped")?
+    let done = done?
+    expect(done.is_fine() && done.text() == "last", heard_of(done))?
+    expect(done.errors.contains("1 job goes before it") && done.errors.contains("it is next"), heard_of(done))?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a service that is killed leaves nothing that the next does not clean up" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try killed(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn killed(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([("offload.toml", "[files]\ninclude = [\".secret\"]"), (".secret", "very secret")])?
+    defer dir.close_quiet()
+    let caller = machinery.start(dir.path(), ["--image", IMAGE, "--env", "TOKEN=hidden value", "--", "sh", "-c", LASTS])?
+    let runs = try machinery.until("running")
+    let is_killed = try machinery.kill_service("-KILL")
+    let done = ended_after(is_killed, move caller, "its service was killed")?
+    let id = runs?
+    is_killed?
+    expect(code(done) == 125 && done.errors.contains("offload logs $id"), heard_of(done))?
+    expect(machinery.containers(id)? != "", "its container should be left")?
+    expect(machinery.list()? == [Row { id: id.clone(), stands: "lost" }], "it is not known as lost")?
+    expect(machinery.containers(id)? == "", "its container is left")?
+    for secret in ["very secret", "hidden value"] {
+        let found = fine("grep", try run_to_end(command("grep", ["-r", secret.clone(), machinery.home.path()])))?
+        expect(found.text() == "", "$secret is kept: ${found.text()}")?
+    }
+}
+
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a service that ends stops its jobs" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(8)?
+        let went = try service_ends(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn service_ends(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let caller = machinery.start(dir.path(), a_job(LASTS))?
+    let runs = try machinery.until("running")
+    let is_ended = try machinery.kill_service("-TERM")
+    let done = ended_after(is_ended, move caller, "its service ended")?
+    is_ended?
+    expect(!done.is_fine(), heard_of(done))?
+    expect(machinery.containers(runs?)? == "", "its container is left")?
+    expect(machinery.list()?[0].stands == "stopped", "what became of it is not known")?
+}
+
+@tag("program") @tag("containers") @timeout(ms: 180000)
+test "a job ends whenever it is told to" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(4)?
+        let went = try whenever(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn whenever(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    // The environment first, so that the times below are those of the job itself.
+    expect(machinery.ran(dir.path(), a_job("true"))?.is_fine(), "no job runs")?
+    for part in 0..12 {
+        let job = machinery.start(dir.path(), a_job(LASTS))?
+        sleep_ms(5 + 25 * part)
+        let told = try interrupt(job)
+        let done = ended_after(told, move job, "told so in part $part")?
+        told?
+        // Told so before it listens, it is ended as any program is, and has asked for nothing yet.
+        expect(code(done) == 130 || done.exit == .Signal(2), "in part $part: ${heard_of(done)}")?
+        for _ in 0..500 {
+            if machinery.list()?.all({ row => row.stands != "waiting" && row.stands != "preparing" && row.stands != "running" }) { break }
+            sleep_ms(50)
+        }
+    }
+    for row in machinery.list()? {
+        expect(row.stands == "stopped" || row.stands == "exit 0", "${row.id} is ${row.stands}")?
+        expect(machinery.containers(row.id)? == "", "a container is left")?
+    }
+}
+
+/// `running` is said just before the container starts. A runtime that is slow to start one makes that moment last, and
+/// to stop a container that has not started does nothing.
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a job that is told to end as it starts does end" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(1)?
+        let went = try as_it_starts(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+/// Write a program that a shell runs.
+priv fn a_script(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    fine(path, try write_text(path, "#!/bin/sh\n$text\n"))?
+    expect(fine("chmod", try run_to_end(command("chmod", ["+x", path.clone()])))?.is_fine(), "it cannot be run")?
+}
+
+fn Machinery.start_with(machinery: Machinery, runtime: str, dir: str, args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process } fails { Wrong }
+{
+    let asked = machinery.run(dir, args)
+    asked.env = .Some(with_variable(asked.env ?? [], RUNTIME_VARIABLE, runtime))
+    fine("offload", try spawn(asked, .Null))?
+}
+
+priv fn as_it_starts(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let slow = at(machinery.home.path(), "slow")
+    a_script(slow, "[ \"$$1\" = start ] && sleep 1\nexec ${machinery.setting.runtime} \"$$@\"")?
+    let job = machinery.start_with(slow, dir.path(), a_job(LASTS))?
+    let told = try {
+        let id = machinery.until("running")?
+        expect(machinery.told(["stop", id.clone()])?.is_fine(), "it is not stopped")?
+        id
+    }
+    let done = ended_after(told, move job, "stopped as it started")?
+    expect(code(done) == 130, heard_of(done))?
+    expect(machinery.containers(told?)? == "", "its container is left")?
+}
+
+/// Podman that is told to end leaves the step running and its container behind.
+@tag("program") @tag("containers") @timeout(ms: 120000)
+test "a build that is stopped leaves nothing" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(1)?
+        let went = try stop_a_build(machinery, machinery.setting.runtime, "here")
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+/// As it is on macOS, where the containers are in a virtual machine: `podman` only talks to a service.
+@target(os: "linux") @tag("program") @tag("containers") @timeout(ms: 120000)
+test "a build elsewhere that is stopped leaves nothing" {
+    provide { std.sys.Host } {
+        let machinery = Machinery.new(1)?
+        let went = try stop_elsewhere(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn stop_elsewhere(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    // Docker always is elsewhere.
+    if machinery.setting.runtime != "podman" { return }
+    let socket = "unix://${at(machinery.home.path(), "podman.sock")}"
+    let far = at(machinery.home.path(), "far")
+    a_script(far, "if [ \"$$1 $$2\" = 'machine ssh' ]; then shift 2; exec sh -c \"$$*\"; fi\nexec podman --remote --url $socket \"$$@\"")?
+    let service = fine("podman", try spawn(command("podman", ["system", "service", "--time", "0", socket]), .Null))?
+    for _ in 0..200 {
+        let answer = try run_to_end(command(far, ["info"]))
+        if answer is .Ok(ran) { if ran.is_fine() { break } }
+        sleep_ms(50)
+    }
+    let went = try stop_a_build(machinery, far, "far")
+    std.sys.IoChild.abort(move service)
+    went?
+}
+
+priv fn stop_a_build(machinery: Machinery, runtime: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let pid = std.sys.Process.pid()
+    let own = "offload-test-$name-$pid"
+    // A base of its own, whose name is in that of the build's container.
+    let tagged = fine("tag", try run_to_end(command(runtime, ["tag", IMAGE, own.clone()])))?
+    expect(tagged.is_fine(), heard_of(tagged))?
+    // A step of another user, that does not listen to being asked. Its time is what it is known by.
+    let time = "7$pid.${name.len()}"
+    let dir = a_project([("offload.Dockerfile", "FROM localhost/$own\nUSER 1000\nRUN trap '' TERM INT; sleep $time; true\n")])?
+    defer dir.close_quiet()
+    let job = machinery.start_with(runtime, dir.path(), ["--", "true"])?
+    let told = try {
+        let runs = false
+        for _ in 0..100 {
+            runs = step_runs(runtime, time)?
+            if runs { break }
+            sleep_ms(50)
+        }
+        expect(runs, "the step does not run")?
+        interrupt(job)?
+    }
+    let done = try ended_after(told, move job, "its build was stopped")
+    let still_runs = try step_runs(runtime, time)
+    let left = try run_to_end(command(runtime, ["ps", "-a", "--external", "--filter", "name=$own", "-q"]))
+    // Only that name. With `untag` Podman takes away all names of the image, and each later test has it sent once more.
+    let _ = try run_to_end(command(runtime, ["rmi", own]))
+    told?
+    let done = done?
+    expect(code(done) == 130, heard_of(done))?
+    expect(!still_runs?, "the step still runs")?
+    expect(fine("ps", left)?.text() == "", "its container is left")?
+}
+
+/// Whether the step of a build runs, seen from a container: it may be in a virtual machine.
+priv fn step_runs(runtime: str, time: str) -> bool needs { std.sys.Process } fails { Wrong } {
+    fine("pgrep", try run_to_end(command(runtime, ["run", "--rm", "--pid=host", IMAGE, "pgrep", "-f", "^sleep $time$$"])))?.is_fine()
+}
+
+/// Only with OFFLOAD_TEST_INSTALL set: it adds a service to the system it runs on, under a name of its own, and takes
+/// it away.
+@tag("installs") @tag("program") @tag("containers") @timeout(ms: 300000)
+test "an installed service runs the jobs and is restarted" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("OFFLOAD_TEST_INSTALL") is .None {
+            std.sys.Stdio.eprintln("not tried: OFFLOAD_TEST_INSTALL is not set")
+            return
+        }
+        let machinery = Machinery.new(1)?
+        let went = try installed(machinery)
+        let undone = try machinery.told(["serve", "--uninstall"])
+        let after = try after_installed(machinery)
+        machinery.end()
+        assert outcome_of(went) == ""
+        assert undone?.errors.contains("not installed any more")
+        assert outcome_of(after) == ""
+    }
+}
+
+priv fn hello(machinery: Machinery) needs { std.sys.Process } fails { Wrong } {
+    let done = machinery.ran(machinery.home.path(), a_job("echo hello"))?
+    expect(done.is_fine() && done.text() == "hello", heard_of(done))?
+}
+
+/// Whether the system started the service, and not a job.
+priv fn is_by_the_system(machinery: Machinery) -> bool needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let parent = fine("ps", try run_to_end(command("ps", ["-o", "ppid=", "-p", machinery.pid()])))?.text().trim()
+    let name = fine("ps", try run_to_end(command("ps", ["-o", "comm=", "-p", parent])))?.text().trim()
+    name == "systemd" || name == "launchd" || name == "/sbin/launchd"
+}
+
+priv fn installed(machinery: Machinery) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    // In place of one that was started by a job.
+    hello(machinery)?
+    let first = machinery.pid()
+    let done = machinery.told(["serve", "--install"])?
+    expect(done.is_fine(), heard_of(done))?
+    expect(machinery.pid() != first && is_by_the_system(machinery)?, "the system did not start it")?
+    hello(machinery)?
+    // After a crash the system starts it again; after an end that was asked for, the next job does.
+    let second = machinery.pid()
+    machinery.kill_service("-KILL")?
+    for _ in 0..500 { if machinery.pid() != second { break }; sleep_ms(50) }
+    expect(machinery.pid() != second, "it is not started again")?
+    hello(machinery)?
+    let third = machinery.pid()
+    machinery.kill_service("-TERM")?
+    hello(machinery)?
+    expect(machinery.pid() != third && is_by_the_system(machinery)?, "the next job did not have the system start it")?
+    // Not while there is work.
+    let job = machinery.start(machinery.home.path(), a_job(LASTS))?
+    let told = try {
+        let id = machinery.until("running")?
+        let refused = machinery.told(["serve", "--install"])?
+        let stopped = machinery.told(["stop", id])?
+        expect(code(refused) == 125, heard_of(refused))?
+        expect(stopped.is_fine(), heard_of(stopped))?
+    }
+    let _ = ended_after(told, move job, "stopped")?
+    told?
+    // A second time over the first.
+    let again = false
+    for _ in 0..100 {
+        again = machinery.told(["serve", "--install"])?.is_fine()
+        if again { break }
+        sleep_ms(50)
+    }
+    expect(again, "it cannot be installed over itself")?
+    hello(machinery)?
+}
+
+priv fn after_installed(machinery: Machinery) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    expect(machinery.told(["serve", "--uninstall"])?.is_fine(), "a second time is not fine")?
+    hello(machinery)?
+    expect(!is_there(at(machinery.home.path(), "state/installed")), "it is still known as installed")?
+}

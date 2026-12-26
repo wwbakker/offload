@@ -1,0 +1,53 @@
+namespace offload
+
+// What the file system service has no single word for.
+
+pub const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// In seconds since 1970.
+pub fn seconds_of(time: std.time.Timestamp) -> u64 {
+    if time.ns < 0 { 0 } else { time.ns.to_u64() / NS_PER_SECOND }
+}
+
+/// In seconds since 1970.
+pub fn now_seconds() -> u64 needs { std.sys.Clock } { seconds_of(std.sys.Clock.wall()) }
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Whether something is there, where a link leads.
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found is .Ok(found) { found.kind is .Dir } else { false }
+}
+
+/// Write a file, in place of what is there. It is not flushed to the disk itself, as nothing here has to be.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file(path, std.bytes.of_str(text))?
+}
+
+/// The text of a file, or nothing when it cannot be had.
+pub fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+/// What is in a folder. Nothing when it cannot be read.
+pub fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(folder)
+    if listed is .Ok(entries) { [entry.name.clone() for entry in entries] } else { [] }
+}
+
+/// A name that nothing else has.
+pub fn random_name() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    std.text.to_hex(bytes)
+}

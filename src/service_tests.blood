@@ -1,0 +1,35 @@
+namespace offload
+
+priv fn a_spec() -> Spec {
+    Spec {
+        project: "p", root: "/p", inside: "", environment: "FROM a", arch: .None, env: [], command: ["true"], out: [],
+        verbose: false, entries: [],
+    }
+}
+
+test "a caller is not believed on paths" {
+    let entry = Entry { path: "a/b", mode: 0o644, modified: 5, included: false, content: .Link("c") }
+    let good = a_spec()
+    good.entries = [entry.clone()]
+    good.out = ["out/deep"]
+    good.inside = "sub"
+    assert problem_of(good) == .None
+    for path in ["/etc/passwd", "../a", "a/../../b", "..", ".", "", "/"] {
+        let bad = a_spec()
+        let elsewhere = entry.clone()
+        elsewhere.path = path.clone()
+        bad.entries = [move elsewhere]
+        assert problem_of(bad) is .Some(_)
+        let bad = a_spec()
+        bad.out = [path.clone()]
+        assert problem_of(bad) is .Some(_)
+    }
+    for path in ["/etc", "..", "a/../..", "a\0b"] {
+        let bad = a_spec()
+        bad.inside = path.clone()
+        assert problem_of(bad) is .Some(_)
+    }
+    let bad = a_spec()
+    bad.command = []
+    assert problem_of(bad) == .Some("there is no command")
+}

@@ -1,0 +1,343 @@
+namespace offload
+
+// What a caller and the service say to each other: frames, each a kind, a length and its bytes. A job's
+// journal is a file of the same frames, so following a job is sending that file on.
+
+/// Changed when an older program would misread what is said.
+pub const PROTOCOL: u32 = 2
+/// Where a machine takes the jobs of others.
+pub const PORT: u16 = 7664
+/// What is read before it is believed.
+pub const LONGEST_FRAME: u64 = 268_435_456
+/// How much of a file is in one frame.
+pub const CHUNK: u64 = 262_144
+/// A kind and a length.
+pub const HEAD: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// JSON.
+    Message
+    Stdout
+    Stderr
+    /// Part of a file. An empty one is its end.
+    Chunk
+}
+
+pub fn Kind.byte(kind: Kind) -> u8 {
+    match kind { .Message => 0, .Stdout => 1, .Stderr => 2, .Chunk => 3 }
+}
+
+@derive(Eq)
+pub struct Frame { kind: Kind, bytes: Vec<u8> }
+
+/// Why the other side could not be heard, or could not hear.
+@derive(Eq)
+pub enum Unheard {
+    Io { source: std.sys.IoError }
+    /// It stopped, in the middle of something or where more was expected.
+    Ended
+    Invalid { problem: str }
+}
+
+impl Show for Unheard {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Io(source) => "${source.kind}"
+            .Ended => "unexpected end of file"
+            .Invalid(problem) => problem.clone()
+        })
+    }
+}
+
+/// The head of a frame, to be followed by so many bytes.
+pub fn put_head(mut out: std.bytes.Bytes, kind: Kind, length: u64) fails { Unheard } {
+    if length > LONGEST_FRAME { fail Unheard.Invalid("more than fits in one message") }
+    out.push_byte(kind.byte())
+    out.push_u32_le(length.to_u32())
+}
+
+pub fn put_frame(mut out: std.bytes.Bytes, kind: Kind, bytes: [u8]) fails { Unheard } {
+    put_head(mut out, kind, bytes.len())?
+    out.push_bytes(bytes)
+}
+
+pub fn put_message<T: std.Json>(mut out: std.bytes.Bytes, message: T) fails { Unheard } {
+    put_frame(mut out, .Message, std.bytes.of_str(std.json.encode(message)))?
+}
+
+/// What a head says, of which all five bytes are there.
+pub fn read_head(head: [u8]) -> (Kind, u64) fails { Unheard } {
+    if head.len() < HEAD { fail Unheard.Ended }
+    let kind: Kind = match head[0] {
+        0 => .Message
+        1 => .Stdout
+        2 => .Stderr
+        3 => .Chunk
+        _ => fail Unheard.Invalid("this is not what offload says")
+    }
+    let length = std.bytes.load_u32_le(head, 1).to_u64()
+    if length > LONGEST_FRAME { fail Unheard.Invalid("a message is too long") }
+    (kind, length)
+}
+
+pub fn read_message<T: std.Json>(bytes: [u8]) -> T fails { Unheard } {
+    try { std.json.decode_bytes<T>(bytes)? } catch { bad => fail Unheard.Invalid(bad.format()) }
+}
+
+/// Said first, by the caller.
+@derive(std.Json, Copy)
+pub struct Hello { protocol: u32 }
+
+/// The answer to it. Nothing more is said when the protocols differ.
+@derive(std.Json)
+pub struct Welcome {
+    protocol: u32
+    /// Which program the service runs: it can be older than the caller's.
+    build: str
+    /// Nothing runs or waits.
+    idle: bool
+    /// Why this caller is not listened to.
+    turned_away: Option<str>
+}
+
+pub enum Request {
+    /// Answered with `Submitting`, until it is accepted, and then with the job's journal.
+    Submit { spec: Spec }
+    /// Answered with `Reply<Summary>`, and then the job's journal from its start.
+    Follow { id: str }
+    /// Answered with `Reply<Nothing>`. A second one does not wait for the job to end by itself.
+    Stop { id: str }
+    /// Answered with `Reply<Vec<Listed>>`: the jobs this caller may see.
+    List
+    /// What the machine can do for a job in this environment. Answered with `Reply<Offer>`.
+    Offer { environment: str }
+    /// End the service, when it is idle. Answered with `Reply<Nothing>`.
+    Quit
+}
+
+@derive(std.Json)
+priv struct WithId { id: str }
+
+@derive(std.Json)
+priv struct WithEnvironment { environment: str }
+
+impl std.Json for Request {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Submit(spec) => put_tagged(mut out, mut at, "Submit", spec)
+            .Follow(id) => put_tagged(mut out, mut at, "Follow", WithId { id: id.clone() })
+            .Stop(id) => put_tagged(mut out, mut at, "Stop", WithId { id: id.clone() })
+            .List => std.json.put(mut out, mut at, "\"List\"")
+            .Offer(environment) => put_tagged(mut out, mut at, "Offer", WithEnvironment { environment: environment.clone() })
+            .Quit => std.json.put(mut out, mut at, "\"Quit\"")
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Request fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Request fails { std.json.Bad } {
+        let start = at
+        match take_tag(bytes, mut at, depth)? {
+            .Alone("List") => .List
+            .Alone("Quit") => .Quit
+            .Before("Submit") => .Submit(take_value<Spec>(bytes, mut at, depth)?)
+            .Before("Follow") => .Follow(take_value<WithId>(bytes, mut at, depth)?.id)
+            .Before("Stop") => .Stop(take_value<WithId>(bytes, mut at, depth)?.id)
+            .Before("Offer") => .Offer(take_value<WithEnvironment>(bytes, mut at, depth)?.environment)
+            _ => fail unknown_tag(start, "a request")
+        }
+    }
+    fn absent() -> Request fails { std.json.Bad } { fail missing("a request") }
+}
+
+@derive(Eq)
+pub enum Submitting {
+    /// Send the content of these entries, by their place in the list: chunks, or `Nothing` in place of a
+    /// file that is not there any more.
+    Need { places: Vec<u64> }
+    /// Answered with `Nothing`: the caller knows what to stop now. Without that, the job is not run.
+    Accepted { id: str }
+    Refused { why: str }
+}
+
+impl std.Json for Submitting {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Need(places) => put_tagged(mut out, mut at, "Need", places)
+            .Accepted(id) => put_tagged(mut out, mut at, "Accepted", WithId { id: id.clone() })
+            .Refused(why) => put_tagged(mut out, mut at, "Refused", why)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Submitting fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Submitting fails { std.json.Bad } {
+        let start = at
+        match take_tag(bytes, mut at, depth)? {
+            .Before("Need") => .Need(take_value<Vec<u64>>(bytes, mut at, depth)?)
+            .Before("Accepted") => .Accepted(take_value<WithId>(bytes, mut at, depth)?.id)
+            .Before("Refused") => .Refused(take_value<str>(bytes, mut at, depth)?)
+            _ => fail unknown_tag(start, "what became of the job")
+        }
+    }
+    fn absent() -> Submitting fails { std.json.Bad } { fail missing("what became of the job") }
+}
+
+/// A job, as it is asked for.
+@derive(std.Json, Eq)
+pub struct Spec {
+    /// What a person calls the project.
+    project: str
+    /// Where it is, on the caller's machine.
+    root: str
+    /// Where in the project the command runs.
+    inside: str
+    /// The Dockerfile's text.
+    environment: str
+    arch: Option<str>
+    env: Vec<Variable>
+    command: Vec<str>
+    /// The results to keep, relative to the project.
+    out: Vec<str>
+    verbose: bool
+    entries: Vec<Entry>
+}
+
+/// One file of the project.
+@derive(std.Json, Eq)
+pub struct Entry {
+    path: str
+    mode: u32
+    /// In seconds since 1970.
+    modified: u64
+    /// Only for the job itself, and not kept: it can be a secret.
+    included: bool
+    content: Content
+}
+
+@derive(std.Json, Eq)
+pub enum Content { File { hash: str }, Link { target: str } }
+
+/// What a journal says beside the job's output.
+@derive(Eq)
+pub enum Event {
+    /// All slots are taken, and so many jobs go before it.
+    Waiting { ahead: u64 }
+    Preparing
+    Started
+    /// Followed by the chunks of an archive, to unpack in this folder of the results.
+    Result { into: str }
+    NoResult { path: str }
+    /// The last there is.
+    Ended { outcome: Outcome }
+}
+
+@derive(std.Json, Copy)
+priv struct WithAhead { ahead: u64 }
+
+@derive(std.Json)
+priv struct WithInto { into: str }
+
+@derive(std.Json)
+priv struct WithPath { path: str }
+
+impl std.Json for Event {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Waiting(ahead) => put_tagged(mut out, mut at, "Waiting", WithAhead { ahead })
+            .Preparing => std.json.put(mut out, mut at, "\"Preparing\"")
+            .Started => std.json.put(mut out, mut at, "\"Started\"")
+            .Result(into) => put_tagged(mut out, mut at, "Result", WithInto { into: into.clone() })
+            .NoResult(path) => put_tagged(mut out, mut at, "NoResult", WithPath { path: path.clone() })
+            .Ended(outcome) => put_tagged(mut out, mut at, "Ended", outcome)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Event fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Event fails { std.json.Bad } {
+        let start = at
+        match take_tag(bytes, mut at, depth)? {
+            .Alone("Preparing") => .Preparing
+            .Alone("Started") => .Started
+            .Before("Waiting") => .Waiting(take_value<WithAhead>(bytes, mut at, depth)?.ahead)
+            .Before("Result") => .Result(take_value<WithInto>(bytes, mut at, depth)?.into)
+            .Before("NoResult") => .NoResult(take_value<WithPath>(bytes, mut at, depth)?.path)
+            .Before("Ended") => .Ended(take_value<Outcome>(bytes, mut at, depth)?)
+            _ => fail unknown_tag(start, "an event")
+        }
+    }
+    fn absent() -> Event fails { std.json.Bad } { fail missing("an event") }
+}
+
+@derive(std.Json, Eq)
+pub enum Outcome {
+    Exited { code: u8 }
+    Stopped
+    /// It could not be run.
+    Failed { said: str }
+    /// The service ended before the job did.
+    Lost
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum Phase { Waiting, Preparing, Running }
+
+/// The phase a job is in, or how it ended.
+@derive(Eq)
+pub enum Stands { Now { phase: Phase }, Over { outcome: Outcome } }
+
+impl std.Json for Stands {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Now(phase) => put_tagged(mut out, mut at, "Ok", phase)
+            .Over(outcome) => put_tagged(mut out, mut at, "Err", outcome)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Stands fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Stands fails { std.json.Bad } {
+        let start = at
+        match take_tag(bytes, mut at, depth)? {
+            .Before("Ok") => .Now(take_value<Phase>(bytes, mut at, depth)?)
+            .Before("Err") => .Over(take_value<Outcome>(bytes, mut at, depth)?)
+            _ => fail unknown_tag(start, "how a job stands")
+        }
+    }
+    fn absent() -> Stands fails { std.json.Bad } { fail missing("how a job stands") }
+}
+
+@derive(std.Json, Eq)
+pub struct Listed { summary: Summary, stands: Stands }
+
+/// What is remembered of a job. Not its variables: they can be secrets.
+@derive(std.Json, Eq)
+pub struct Summary {
+    id: str
+    project: str
+    root: str
+    command: Vec<str>
+    /// In seconds since 1970.
+    asked: u64
+    /// The other machine it was asked from, and who asked it there.
+    from: Option<Origin>
+}
+
+@derive(std.Json, Eq)
+pub struct Origin { machine: str, names: Vec<str> }
+
+/// What a machine can do for a job, now.
+@derive(std.Json, Eq)
+pub struct Offer {
+    arch: str
+    slots: u64
+    /// Those that run, wait, or are being sent.
+    jobs: u64
+    /// How many programs want each of its threads.
+    load: f32
+    /// Other work than jobs keeps it busy.
+    is_overloaded: bool = false
+    /// The job's environment was built there before.
+    has_environment: bool
+    /// Why it can take no job at all.
+    problem: Option<str>
+}
+
+/// Of a machine that takes no jobs, for this reason.
+pub fn Offer.none(problem: str) -> Offer {
+    Offer { arch: "", slots: 0, jobs: 0, load: 0.0, has_environment: false, problem: .Some(problem.clone()) }
+}

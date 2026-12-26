@@ -1,0 +1,121 @@
+namespace offload
+
+// What Tailscale knows: which machines there are, and who a caller is.
+
+/// This machine's network, as it is now.
+@derive(Eq)
+pub struct Tailnet {
+    name: str
+    addresses: Vec<std.sys.IpAddr>
+    /// None for a machine with a tag.
+    owner: Option<u64>
+    peers: Vec<Peer>
+}
+
+@derive(Eq)
+pub struct Peer {
+    name: str
+    address: std.sys.IpAddr
+    /// Of the same person as this machine.
+    is_own: bool
+}
+
+/// Who calls.
+@derive(Eq)
+pub struct Who {
+    machine: str
+    /// The person's login name, or the tags of a machine that is nobody's.
+    names: Vec<str>
+    owner: Option<u64>
+}
+
+/// The network as it is now, or nothing where there is none.
+pub fn read_tailnet(here: Here) -> Option<Tailnet> needs { std.sys.Process } {
+    let .Some(said) = ask_tailscale(here, ["status", "--json"]) else { return .None }
+    parse_status(said.view_of())
+}
+
+pub fn who_is(here: Here, caller: std.sys.SocketAddr) -> Option<Who> needs { std.sys.Process } {
+    let .Some(said) = ask_tailscale(here, ["whois", "--json", caller.text()]) else { return .None }
+    parse_who(said.view_of())
+}
+
+priv fn ask_tailscale(here: Here, args: Vec<str>) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    for program in here.tailscales {
+        let asked = command(program, args)
+        // The app on macOS is told by this that it is asked something, and not to open.
+        asked.env = .Some(with_variable(here.variables, "TAILSCALE_BE_CLI", "1"))
+        let answer = try run_to_end(asked)
+        if answer is .Ok(ran) { return if ran.is_fine() { .Some(ran.output.clone()) } else { .None } }
+    }
+    .None
+}
+
+pub fn parse_status(json: [u8]) -> Option<Tailnet> { (try status_in(.new(json))).ok() ?? .None }
+
+priv fn status_in(status: std.json.Cursor) -> Option<Tailnet> fails { std.json.Bad } {
+    if status.field("BackendState")?.as_str()? != "Running" { return .None }
+    let own = status.field("Self")?
+    let owner = owner_of(own.field("UserID")?.as_u64()?, tags_of(own)?)
+    let peers: Vec<Peer> = []
+    if status.opt_field("Peer")? is .Some(all) {
+        let rest = all
+        while rest.next_field()? is .Some(field) {
+            let node = field.value
+            let system = node.str_or("OS", "")?
+            if !node.bool_or("Online", false)? || (system != "linux" && system != "macOS") { continue }
+            let addresses = addresses_of(node)?
+            if addresses.is_empty() { continue }
+            let theirs = owner_of(node.field("UserID")?.as_u64()?, tags_of(node)?)
+            peers.push(Peer {
+                name: short(node.field("DNSName")?.as_str()?),
+                address: addresses[0],
+                is_own: !(owner is .None) && theirs == owner,
+            })
+        }
+    }
+    peers.sort_by { a, b => a.name.cmp(b.name) }
+    .Some(Tailnet { name: short(own.field("DNSName")?.as_str()?), addresses: addresses_of(own)?, owner, peers })
+}
+
+pub fn parse_who(json: [u8]) -> Option<Who> { (try who_in(.new(json))).ok() }
+
+priv fn who_in(who: std.json.Cursor) -> Who fails { std.json.Bad } {
+    let node = who.field("Node")?
+    let tags = tags_of(node)?
+    let login = who.field("UserProfile")?.field("LoginName")?.as_str()?
+    Who {
+        machine: short(node.field("Name")?.as_str()?),
+        names: if tags.is_empty() { [login] } else { tags.clone() },
+        owner: owner_of(node.field("User")?.as_u64()?, tags),
+    }
+}
+
+priv fn texts_in(node: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let texts: Vec<str> = []
+    if node.opt_field(key)? is .Some(list) {
+        let rest = list
+        while rest.next_elem()? is .Some(one) { texts.push(one.as_str()?) }
+    }
+    texts
+}
+
+priv fn tags_of(node: std.json.Cursor) -> Vec<str> fails { std.json.Bad } { texts_in(node, "Tags")? }
+
+priv fn addresses_of(node: std.json.Cursor) -> Vec<std.sys.IpAddr> fails { std.json.Bad } {
+    let addresses: Vec<std.sys.IpAddr> = []
+    for text in texts_in(node, "TailscaleIPs")? {
+        let address = try std.sys.IpAddr.parse(text)
+        if address is .Ok(address) { addresses.push(address) }
+    }
+    addresses
+}
+
+/// A machine with a tag is nobody's, whoever added it.
+priv fn owner_of(user: u64, tags: Vec<str>) -> Option<u64> { if tags.is_empty() { .Some(user) } else { .None } }
+
+/// What a machine is called within its network. That is one name only once, unlike the name it has itself.
+priv fn short(dns_name: str) -> str {
+    let parts = try dns_name.split_once(".")
+    if parts is .Ok(parts) { parts.before.clone() } else { dns_name.clone() }
+}

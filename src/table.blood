@@ -1,0 +1,70 @@
+namespace offload
+
+/// A table of a TOML file, read strictly: a key nobody knows is a mistake, not something to pass over.
+pub struct Table {
+    /// Its own name, for what is said of it.
+    of: str
+    value: toml.Value
+}
+
+pub fn parse_toml(text: str) -> toml.Value fails { Unreadable } {
+    try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Unreadable { problem: "line $line, column $col: $msg" }
+    }
+}
+
+priv fn Table.name_of(table: Table, key: str) -> str {
+    if table.of == "" { key.clone() } else { "${table.of}.$key" }
+}
+
+priv fn Table.wrong(table: Table, key: str, expected: str) -> Unreadable {
+    Unreadable { problem: "${table.name_of(key)} must be $expected" }
+}
+
+/// Fails when there is another key than these.
+pub fn Table.only(table: Table, known: Vec<str>) fails { Unreadable } {
+    let .Table(entries) = table.value else { return }
+    for entry in entries {
+        if !known.contains(entry.key) {
+            fail Unreadable { problem: "unknown field `${table.name_of(entry.key)}`, expected one of ${std.text.join(known, ", ")}" }
+        }
+    }
+}
+
+priv fn Table.find(table: Table, key: str) -> Option<view toml.Value> {
+    let .Table(entries) = table.value else { return .None }
+    for i in 0..entries.len() { if entries[i].key == key { return .Some(entries[i].value) } }
+    .None
+}
+
+pub fn Table.text(table: Table, key: str) -> Option<str> fails { Unreadable } {
+    let .Some(value) = table.find(key) else { return .None }
+    if value is .Str(text) { .Some(text.clone()) } else { fail table.wrong(key, "a text") }
+}
+
+pub fn Table.number(table: Table, key: str) -> Option<u64> fails { Unreadable } {
+    let .Some(value) = table.find(key) else { return .None }
+    if value is .Int(n) { if n >= 0 { return .Some(n.to_u64()) } }
+    fail table.wrong(key, "a whole number, not below zero")
+}
+
+pub fn Table.truth(table: Table, key: str) -> Option<bool> fails { Unreadable } {
+    let .Some(value) = table.find(key) else { return .None }
+    if value is .Bool(b) { .Some(b) } else { fail table.wrong(key, "true or false") }
+}
+
+pub fn Table.table(table: Table, key: str) -> Option<Table> fails { Unreadable } {
+    let .Some(value) = table.find(key) else { return .None }
+    if value is .Table(_) { .Some(Table { of: table.name_of(key), value: value.to_owned() }) } else { fail table.wrong(key, "a table") }
+}
+
+/// The texts in a list. None when it is not there.
+pub fn Table.texts(table: Table, key: str) -> Vec<str> fails { Unreadable } {
+    let .Some(value) = table.find(key) else { return [] }
+    let .Array(items) = value else { fail table.wrong(key, "a list of texts") }
+    let texts: Vec<str> = []
+    for item in items {
+        if item is .Str(text) { texts.push(text.clone()) } else { fail table.wrong(key, "a list of texts") }
+    }
+    texts
+}

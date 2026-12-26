@@ -1,0 +1,76 @@
+namespace offload
+
+// What this machine offers, and how busy it is.
+
+/// How long work can still be seen in the load, which is an average over a minute. In seconds.
+const LOAD_LASTS: u64 = 180
+
+/// `machine.toml`.
+pub struct MachineConfig {
+    slots: Option<u64> = .None
+    /// Whether jobs of other machines are taken.
+    shared: bool = false
+    /// Who else may give it work, besides its owner: a login name, or a tag.
+    allow: Vec<str> = []
+    /// Machines to give work to that are not the user's own.
+    also_use: Vec<str> = []
+}
+
+/// Read again each time, so that it can be changed while jobs run.
+pub fn MachineConfig.read(places: Places) -> MachineConfig needs { std.sys.Fs, std.sys.Stdio } {
+    let path = places.machine_config()
+    let .Some(text) = text_of(path) else { return MachineConfig {} }
+    parse_machine(text) catch {
+        Unreadable { problem } => {
+            std.sys.Stdio.eprintln("$path is not used: $problem")
+            MachineConfig {}
+        }
+    }
+}
+
+pub fn parse_machine(text: str) -> MachineConfig fails { Unreadable } {
+    let table = Table { of: "", value: parse_toml(text)? }
+    table.only(["slots", "shared", "allow", "use"])?
+    MachineConfig {
+        slots: table.number("slots")?,
+        shared: table.truth("shared")? ?? false,
+        allow: table.texts("allow")?,
+        also_use: table.texts("use")?,
+    }
+}
+
+/// How many jobs run at once. None at all is a choice too.
+pub fn MachineConfig.slots_with(config: MachineConfig, threads: u64) -> u64 {
+    // Heavy work has several threads itself.
+    config.slots ?? (threads + 3) / 4
+}
+
+pub fn slots_of(here: Here) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    MachineConfig.read(here.places).slots_with(here.threads)
+}
+
+/// How many wait for each thread of the processor, over the last minute: more than one is too much.
+pub fn load_of(here: Here) -> f32 needs { std.sys.Fs, std.sys.Process } {
+    let said = text_of("/proc/loadavg") ?? said_by_sysctl()
+    (first_number(said) ?? 0.0) / here.threads.to_f32()
+}
+
+priv fn said_by_sysctl() -> str needs { std.sys.Process } {
+    let answer = try run_to_end(command("sysctl", ["-n", "vm.loadavg"]))
+    if answer is .Ok(ran) { ran.text() } else { "" }
+}
+
+/// Whether other work keeps this machine busy. What jobs take is what the slots are for, and the load is still of
+/// them for a while after they ended. `since_the_last` is in seconds.
+pub fn is_overloaded(load: f32, jobs: u64, since_the_last: Option<u64>) -> bool {
+    let is_long_ago = if since_the_last is .Some(age) { age > LOAD_LASTS } else { true }
+    load > 1.0 && jobs == 0 && is_long_ago
+}
+
+pub fn first_number(text: str) -> Option<f32> {
+    for word in text.split_whitespace() {
+        let number = try std.num.parse_f32(word.replace(",", "."))
+        if number is .Ok(number) { return .Some(number) }
+    }
+    .None
+}

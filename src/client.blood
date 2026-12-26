@@ -1,0 +1,183 @@
+namespace offload
+
+// Reaching the service of a machine. On this one it is started when there is none.
+
+const START_WAIT_NS: u64 = 10_000_000_000
+const LOOK_EVERY_MS: u64 = 10
+/// A machine that is on answers sooner, also from far away. In seconds.
+const CONNECT_WAIT: i64 = 2
+/// How long it can take to answer a question. In seconds.
+const ANSWER_WAIT: i64 = 5
+
+pub const TALKING: str = "the service could not be talked to"
+const STARTING: str = "the service could not be started"
+
+/// A machine to give work to.
+@derive(Eq)
+pub enum Machine { Own, There { name: str, address: std.sys.SocketAddr } }
+
+/// A link on which the service said who it is.
+linear struct Greeted { link: Link, welcome: Welcome }
+
+priv fn connect(places: Places, protocol: u32) -> Greeted needs { std.sys.Net, Local } fails { Unheard } {
+    let fd = Local.connect(places.socket()) catch { error => fail Unheard.Io(error) }
+    greet(Link.over(move fd), protocol)?
+}
+
+priv fn greet(move link: Link, protocol: u32) -> Greeted needs { std.sys.Net } fails { Unheard } {
+    let said = try { link.send(Hello { protocol })?; link.receive<Welcome>()? }
+    match move said {
+        .Ok(welcome) => Greeted { link: move link, welcome: move welcome }
+        .Err(error) => { link.close(); fail move error }
+    }
+}
+
+pub fn reach(here: Here, machine: Machine) -> Link
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sockets, Local } fails { Failure }
+{
+    match machine {
+        .Own => reach_here(here)?
+        .There { name, address } => reach_there(name, address)?
+    }
+}
+
+/// Ask one thing, and have the answer.
+pub fn ask<T: std.Json>(here: Here, machine: Machine, request: Request) -> T
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sockets, Local } fails { Failure }
+{
+    let link = reach(here, machine)?
+    let answered = try { link.send(request)?; link.receive<Reply<T>>()? }
+    link.close()
+    match move doing(TALKING, move answered)? {
+        .Ok(answer) => move answer
+        .Err(why) => fail Failure.Refused(why.clone())
+    }
+}
+
+priv fn reach_there(name: str, address: std.sys.SocketAddr) -> Link needs { std.sys.Net, Sockets } fails { Failure } {
+    let reaching = "$name could not be reached"
+    let fd = doing(reaching, try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: CONNECT_WAIT, nsec: 0 })))?
+    let is_set = try { keep_alive(fd)?; wait_at_most(fd, ANSWER_WAIT)? }
+    if is_set is .Err(_) { std.sys.Net.close_quiet(move fd); doing(reaching, is_set)?; fail Failure.Stopped }
+    let Greeted { link, welcome } = move doing(reaching, try greet(Link.over(move fd), PROTOCOL))?
+    let problem: Option<str> = if welcome.turned_away is .Some(why) { .Some("$name: $why") }
+        else if welcome.protocol != PROTOCOL { .Some("$name has another version of offload") }
+        // From here on it can be long before there is something to say. That it is still there is seen to below.
+        else if (try wait_at_most(link.fd, 0)) is .Err(error) { .Some("$reaching: $error") }
+        else { .None }
+    if problem is .Some(why) { link.close(); fail Failure.Refused(why.clone()) }
+    link
+}
+
+/// Reach the service of this machine. One of another build of this program is replaced when it has nothing to do.
+/// What is installed is the service, whichever build asks.
+priv fn reach_here(here: Here) -> Link needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Local } fails { Failure } {
+    let places = here.places
+    let own = if installed_program(places) is .Some(program) { build_of(program) } else { build_id() }
+    let connected = try connect(places, PROTOCOL)
+    if move connected is .Ok(greeted) {
+        let Greeted { link, welcome } = move greeted
+        if welcome.build == own && welcome.protocol == PROTOCOL { return link }
+        link.close()
+        if welcome.build == own || !(welcome.idle && quit(places, welcome.protocol)) {
+            // It has work: a job that is asked for joins it, when it understands what is said.
+            if welcome.protocol != PROTOCOL { fail Failure.OtherService }
+            let Greeted { link: again, .. } = move doing(TALKING, try connect(places, PROTOCOL))?
+            return again
+        }
+    }
+    start_service(here)?
+}
+
+/// Have the service end, and wait until it has. Answers whether it does: not when it has jobs. It only listens to who
+/// has its own protocol, and in each of them this is said the same.
+priv fn quit(places: Places, protocol: u32) -> bool needs { std.sys.Net, Local } {
+    match move (try connect(places, protocol)) {
+        .Err(_) => true
+        .Ok(greeted) => {
+            let Greeted { link, .. } = move greeted
+            let agreed = try { link.send(Request.Quit)?; link.receive<Reply<Nothing>>()? }
+            let is_agreed = agreed is .Ok(.Ok(_))
+            // Its side of the connection closes as it ends. The next one could not start before that.
+            if is_agreed { link.wait_for_end() }
+            link.close()
+            is_agreed
+        }
+    }
+}
+
+/// Have no service run, to start another in its place.
+pub fn retire(places: Places) needs { std.sys.Net, Local } fails { Failure } {
+    match move (try connect(places, PROTOCOL)) {
+        .Err(_) => {}
+        .Ok(greeted) => {
+            let Greeted { link, welcome } = move greeted
+            link.close()
+            if !(welcome.idle && quit(places, welcome.protocol)) {
+                fail Failure.Refused("the service has jobs: wait for them, or stop them, and try again")
+            }
+        }
+    }
+}
+
+/// Start the service, apart from this program, and wait until it answers.
+priv fn start_service(here: Here) -> Link needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Local } fails { Failure } {
+    let places = here.places
+    doing(STARTING, try std.sys.Fs.make_dir_all(places.state))?
+    let is_installed = false
+    if !(installed_program(places) is .None) {
+        let started = try start_installed(here)
+        if started is .Err(failure) { say("the installed service did not start, so this is another: $failure") } else { is_installed = true }
+    }
+    let service: Option<std.sys.IoChild> = if is_installed { .None } else { .Some(spawn_service(places)?) }
+    let since = std.sys.Clock.now()
+    let ended = loop {
+        // Another caller may have started one at the same moment: either will do.
+        if move (try connect(places, PROTOCOL)) is .Ok(greeted) {
+            let Greeted { link, welcome } = move greeted
+            if welcome.protocol == PROTOCOL { break Result<Link, Failure>.Ok(move link) }
+            link.close()
+            break .Err(Failure.OtherService)
+        }
+        let (kept, has_failed) = look_at(move service)
+        service = move kept
+        if has_failed || std.sys.Clock.now().saturating_sub(since) > START_WAIT_NS {
+            break .Err(Failure.NoService((text_of(places.log()) ?? "").trim()))
+        }
+        sleep_ms(LOOK_EVERY_MS)
+    }
+    if move service is .Some(child) {
+        // It goes on by itself, whatever becomes of this program.
+        if move std.sys.IoChild.detach(move child) is .Err(refused) {
+            let std.sys.IoDetachError { child: kept, .. } = move refused
+            let _ = try std.sys.IoChild.close_exit(move kept)
+        }
+    }
+    (move ended)?
+}
+
+/// Whether the service that was started has ended, and not because there is one already.
+priv fn look_at(move service: Option<std.sys.IoChild>) -> (Option<std.sys.IoChild>, bool) {
+    match move service {
+        .None => (.None, false)
+        .Some(child) => {
+            let ended = try child.try_wait()
+            (.Some(move child), ended is .Ok(.Some(exit)) && exit != .Code(0))
+        }
+    }
+}
+
+priv fn spawn_service(places: Places) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let asked = command(doing(STARTING, try std.sys.Process.self_path())?, ["serve"])
+    asked.cwd = "/"
+    let log = std.sys.Stream.File { path: places.log() }
+    // Not in this terminal, whose Ctrl-C is for the job.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: true, reset_sigpipe: true, detached: true }
+    doing(STARTING, try std.sys.spawn_io(asked, options))?
+}
+
+pub fn stop(here: Here, machine: Machine, id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sockets, Local } fails { Failure }
+{
+    let _ = ask<Nothing>(here, machine, .Stop(id.clone()))?
+}

@@ -1,0 +1,62 @@
+namespace offload
+
+// Paths are text here. One that is not cannot be said to another machine, and is refused where it is read.
+
+/// `path` as seen from `dir`: itself, when it starts at the root.
+pub fn at(dir: str, path: str) -> str {
+    if path == "" { return dir.clone() }
+    if dir == "" || path.starts_with("/") { return path.clone() }
+    if dir.ends_with("/") { "$dir$path" } else { "$dir/$path" }
+}
+
+/// The folder it is in. Nothing for a single name.
+pub fn folder_of(path: str) -> str {
+    let end = path.rfind("/") catch { std.NotFound { .. } => return "" }
+    if end == 0 && path.len() > 1 { "/" } else { path[0..end].clone() }
+}
+
+pub fn name_in(path: str) -> str {
+    let end = path.rfind("/") catch { std.NotFound { .. } => return path.clone() }
+    path[end + 1..].clone()
+}
+
+/// Whether it is this folder, or something in it.
+pub fn is_in(path: str, folder: str) -> bool {
+    folder == "" || path == folder || (path.starts_with(folder) && path.byte(folder.len()) == '/')
+}
+
+/// The folders a path goes through, the nearest first.
+pub fn folders_of(path: str) -> Vec<str> {
+    let folders: Vec<str> = []
+    let folder = folder_of(path)
+    while folder != "" {
+        folders.push(folder.clone())
+        if folder == "/" { break }
+        folder = folder_of(folder)
+    }
+    folders
+}
+
+/// Without what does nothing: `./`, and slashes too many.
+pub fn plain(path: str) -> str {
+    let parts = [part.clone() for part in path.split("/") if part != "" && part != "."]
+    let whole = std.text.join(parts, "/")
+    if path.starts_with("/") { "/$whole" } else { whole }
+}
+
+/// Whether a path as written stays inside the project.
+pub fn is_inside(path: str) -> bool {
+    if path.starts_with("/") || path.contains("\0") { return false }
+    for part in path.split("/") { if part == ".." { return false } }
+    true
+}
+
+/// Whether it stays inside, and is more than the folder itself.
+pub fn is_a_place(path: str) -> bool { is_inside(path) && plain(path) != "" }
+
+/// In order, and each only once.
+pub fn sorted(move paths: Vec<str>) -> Vec<str> {
+    paths.sort()
+    paths.dedup()
+    paths
+}

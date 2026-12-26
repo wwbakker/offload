@@ -1,0 +1,51 @@
+namespace offload
+
+/// The best of the machines that can take a job, by its place in the list. This machine is the first.
+pub fn choose(offers: [Offer], arch: Option<str>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..offers.len() {
+        if !fits(offers[i], arch) { continue }
+        if best is .Some(b) {
+            if !is_better(standing(offers[i]), standing(offers[b])) { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn fits(offer: Offer, arch: Option<str>) -> bool {
+    let is_right = if arch is .Some(arch) { arch == offer.arch } else { true }
+    offer.problem is .None && offer.slots > 0 && is_right
+}
+
+@derive(Copy)
+priv enum Standing {
+    /// There is a free slot.
+    Now { is_overloaded: bool, must_build: bool, share_taken: u64 }
+    /// It would wait. How long is not known, only behind how many.
+    Later { jobs_per_slot: u64 }
+}
+
+priv fn standing(offer: Offer) -> Standing {
+    // Another machine says these numbers: they can be anything.
+    let per_thousand = offer.jobs.saturating_mul(1000) / offer.slots
+    if offer.jobs < offer.slots {
+        .Now { is_overloaded: offer.is_overloaded, must_build: !offer.has_environment, share_taken: per_thousand }
+    } else {
+        .Later(per_thousand)
+    }
+}
+
+priv fn is_better(a: Standing, b: Standing) -> bool {
+    match (a, b) {
+        (.Now { is_overloaded: a_over, must_build: a_build, share_taken: a_share },
+         .Now { is_overloaded: b_over, must_build: b_build, share_taken: b_share }) => {
+            if a_over != b_over { return b_over }
+            if a_build != b_build { return b_build }
+            a_share < b_share
+        }
+        (.Now { .. }, .Later(_)) => true
+        (.Later(_), .Now { .. }) => false
+        (.Later(a_jobs), .Later(b_jobs)) => a_jobs < b_jobs
+    }
+}
