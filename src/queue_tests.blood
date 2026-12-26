@@ -1,0 +1,21 @@
+namespace offload
+
+test "jobs start in order and never more than there are slots" {
+    let queue = Queue {}
+    for id in ["a", "b", "c", "d"] { queue.add(id) }
+    assert queue.next(2) == .Some("a")
+    assert queue.next(2) == .Some("b")
+    assert queue.next(2) == .None
+    assert queue.leave("c")
+    assert !queue.leave("a")
+    queue.end("b")
+    assert queue.next(2) == .Some("d")
+    // Fewer slots than run: nothing is stopped, and nothing starts.
+    queue.add("e")
+    queue.end("a")
+    assert queue.next(1) == .None
+    queue.end("d")
+    assert queue.next(1) == .Some("e")
+    queue.end("e")
+    assert queue.is_idle()
+}

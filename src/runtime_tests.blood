@@ -1,0 +1,54 @@
+namespace offload
+
+priv fn headers_in(archive: [u8]) -> Vec<tar.Header> fails { tar.Error } {
+    let reader = tar.Reader.with_options(.raw())
+    reader.push(archive)
+    let headers: Vec<tar.Header> = []
+    loop {
+        match reader.next()? {
+            .Entry(header) => headers.push(header.clone())
+            .NeedMore | .End => return headers
+            _ => {}
+        }
+    }
+}
+
+test "a project is packed where the image wants it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let long = "${std.text.repeat("d", 90)}/${std.text.repeat("f", 90)}"
+        write_text(at(root, "content"), "content\n")?
+        let entries: Vec<Entry> = [
+            Entry { path: "a/run", mode: 0o755, modified: 1, included: false, content: .File("") },
+            Entry { path: "a/link", mode: 0o777, modified: 1, included: false, content: .Link("/etc/passwd") },
+            Entry { path: long.clone(), mode: 0o600, modified: 18_446_744_073_709_551_615, included: false, content: .File("") },
+        ]
+        let image = Image { id: "", workdir: "/home/me", owner: Owner { uid: 12, gid: 34 } }
+        let reader = spawn(command("cat", []), .Pipe)?
+        let packed: Option<()> = try pack(entries, image, { _ => at(root, "content") }, mut reader)
+        reader.close_stdin()
+        let archive = finish(move reader)?
+        assert packed is .Some(_)
+        let headers = headers_in(archive.output.view_of())?
+        assert [plain(header.path) for header in headers] == [
+            "home/me", "home/me/a", "home/me/${long.split("/")[0]}", "home/me/a/run", "home/me/a/link", "home/me/$long",
+        ]
+        assert headers.all({ header => header.uid == 12 && header.gid == 34 })
+        assert headers[0].kind is .Directory && headers[0].mode == 0o755
+        assert headers[3].kind is .Regular && headers[3].mode == 0o755 && headers[3].size == 8
+        assert headers[4].kind is .Symlink && headers[4].link == "/etc/passwd"
+        assert headers[5].mode == 0o600
+    }
+}
+
+test "variables the runtime acts on are not given to it" {
+    assert is_of_the_runtime("PATH") && is_of_the_runtime("https_proxy") && is_of_the_runtime("DOCKER_HOST")
+    assert !is_of_the_runtime("TOKEN") && !is_of_the_runtime("MY_PATH")
+}
+
+test "a build is ended by its mark" {
+    assert script_to_end("m") == "own=; [ \"$$(id -u)\" = 0 ] || own='podman unshare'; for p in $$($$own grep -ls m /proc/[0-9]*/root/etc/hosts | cut -d/ -f3); do $$own kill -KILL $$p && echo $$p; done"
+    provide { std.sys.Host } { assert run_to_end(command("sh", ["-nc", script_to_end("m")]))?.errors == "" }
+}

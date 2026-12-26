@@ -1,0 +1,73 @@
+namespace offload
+
+/// Run a command on whichever of your machines has room, as if it ran here.
+@derive(cli.Command)
+@cli.Command(name: "offload", version: "offload 0.1.0")
+pub enum Typed {
+    /// Run a command in a container, with this project's files. Its exit code is the command's own.
+    Run(RunArgs)
+    /// The jobs: what waits, what runs, and what ended in the last day
+    List {
+        @cli.Command(value_name: "MACHINE", help: "Only those on this machine: its name in Tailscale, or here")
+        on: Option<str>
+    }
+    /// What a job said, from its start, and what it goes on to say. Ends as `run` would have, results included.
+    Logs {
+        @cli.Command(positional: true)
+        job: str
+        @cli.Command(value_name: "MACHINE", help: "The machine it is on, when it is not one of yours")
+        on: Option<str>
+    }
+    /// Stop a job. A second time does not wait for it to end by itself.
+    Stop {
+        @cli.Command(positional: true)
+        job: str
+        @cli.Command(value_name: "MACHINE", help: "The machine it is on, when it is not one of yours")
+        on: Option<str>
+    }
+    /// The machines that can be given work, and how busy they are
+    Machines
+    /// Be the service that runs the jobs. It is started by itself when a job needs it.
+    Serve {
+        @cli.Command(help: "Have it run from login on, instead of being it now", conflicts: "uninstall")
+        install: bool
+        @cli.Command(help: "Undo that")
+        uninstall: bool
+    }
+}
+
+@derive(cli.Command)
+pub struct RunArgs {
+    /// The machine to run on, instead of the best one: its name in Tailscale, or here
+    @cli.Command(value_name: "MACHINE")
+    on: Option<str>
+    /// The image to run in, instead of what the project says
+    @cli.Command(conflicts: "dockerfile")
+    image: Option<str>
+    /// The Dockerfile to run in, instead of what the project says
+    @cli.Command(value_name: "FILE")
+    dockerfile: Option<str>
+    /// A result to keep, relative to the project: it is copied to .offload/<job>/
+    @cli.Command(value_name: "PATH")
+    out: Vec<str>
+    /// A variable to pass on: NAME for the value it has here, or NAME=VALUE
+    @cli.Command(value_name: "NAME[=VALUE]")
+    env: Vec<str>
+    /// Show how the environment is built
+    @cli.Command(short: "v")
+    verbose: bool
+    /// The command, after --
+    @cli.Command(positional: true, value_name: "-- COMMAND")
+    command: Vec<cli.RawOperand>
+}
+
+/// The command that was typed. An option of its own would otherwise be taken for one of `offload`.
+pub fn command_of(args: RunArgs) -> Vec<str> fails { cli.Usage } {
+    let command: Vec<str> = []
+    for word in args.command {
+        if !word.after_double_dash { fail cli.refuse("${word.path.display_safe()}: the command goes after --, as in: offload run -- make test") }
+        command.push(word.path.to_str() catch { _ => fail cli.refuse("${word.path.display_safe()} is not UTF-8") })
+    }
+    if command.is_empty() { fail cli.refuse("name a command after --, as in: offload run -- make test") }
+    command
+}

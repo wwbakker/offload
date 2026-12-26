@@ -1,0 +1,48 @@
+hello	{"protocol":2}
+welcome	{"protocol":2,"build":"0123456789abcdef","idle":true,"turned_away":null}
+welcome	{"protocol":2,"build":"","idle":false,"turned_away":"no"}
+request	{"Submit":{"project":"p","root":"/home/me/p","inside":"sub","environment":"FROM a\nWORKDIR /work\n","arch":null,"env":[["A","b=c"],["E",""]],"command":["sh","-c","echo 🦀/\\"],"out":["out/deep"],"verbose":true,"entries":[{"path":"src/a b.rs","mode":493,"modified":1766700000,"included":false,"content":{"File":{"hash":"abababababababababababababababababababababababababababababababab"}}},{"path":".env\"quoted\"\né\u0001","mode":420,"modified":0,"included":true,"content":{"Link":{"target":"../x"}}}]}}
+request	{"Submit":{"project":"p","root":"/home/me/p","inside":"sub","environment":"FROM a\nWORKDIR /work\n","arch":"amd64","env":[["A","b=c"],["E",""]],"command":["sh","-c","echo 🦀/\\"],"out":["out/deep"],"verbose":true,"entries":[{"path":"src/a b.rs","mode":493,"modified":1766700000,"included":false,"content":{"File":{"hash":"abababababababababababababababababababababababababababababababab"}}},{"path":".env\"quoted\"\né\u0001","mode":420,"modified":0,"included":true,"content":{"Link":{"target":"../x"}}}]}}
+request	{"Follow":{"id":"abcde"}}
+request	{"Stop":{"id":"abcde"}}
+request	"List"
+request	{"Offer":{"environment":"ff00"}}
+request	"Quit"
+submitting	{"Need":[0,3,17]}
+submitting	{"Need":[]}
+submitting	{"Accepted":{"id":"abcde"}}
+submitting	{"Refused":"no \"room\""}
+known	null
+gone	null
+reply-unit	{"Ok":null}
+reply-unit	{"Err":"it has jobs"}
+reply-summary	{"Ok":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null}}
+reply-summary	{"Ok":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":{"machine":"desk","names":["me@example.com"]}}}
+reply-summary	{"Err":"there is no job x"}
+reply-list	{"Ok":[{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Ok":"Waiting"}},{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Ok":"Preparing"}},{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Ok":"Running"}},{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Err":{"Exited":{"code":255}}}},{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Err":"Stopped"}},{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Err":{"Failed":{"said":"why\nnot"}}}},{"summary":{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":null},"stands":{"Err":"Lost"}}]}
+reply-list	{"Ok":[]}
+reply-offer	{"Ok":{"arch":"arm64","slots":4,"jobs":1,"load":0.0,"is_overloaded":false,"has_environment":true,"problem":null}}
+reply-offer	{"Ok":{"arch":"arm64","slots":4,"jobs":1,"load":0.1,"is_overloaded":false,"has_environment":true,"problem":null}}
+reply-offer	{"Ok":{"arch":"arm64","slots":4,"jobs":1,"load":1.5,"is_overloaded":true,"has_environment":true,"problem":null}}
+reply-offer	{"Ok":{"arch":"arm64","slots":4,"jobs":1,"load":12.345678,"is_overloaded":true,"has_environment":true,"problem":null}}
+reply-offer	{"Ok":{"arch":"arm64","slots":4,"jobs":1,"load":0.33333334,"is_overloaded":false,"has_environment":true,"problem":null}}
+reply-offer	{"Ok":{"arch":"arm64","slots":4,"jobs":1,"load":100.0,"is_overloaded":true,"has_environment":true,"problem":null}}
+reply-offer	{"Ok":{"arch":"","slots":0,"jobs":0,"load":0.0,"is_overloaded":false,"has_environment":false,"problem":"neither\npodman"}}
+event	{"Waiting":{"ahead":2}}
+event	"Preparing"
+event	"Started"
+event	{"Result":{"into":""}}
+event	{"NoResult":{"path":"x/y"}}
+event	{"Ended":{"Exited":{"code":0}}}
+event	{"Ended":"Stopped"}
+event	{"Ended":{"Failed":{"said":"s"}}}
+event	{"Ended":"Lost"}
+summary	{"id":"abcde","project":"p","root":"/r","command":["x"],"asked":1766700001,"from":{"machine":"desk","names":["me@example.com"]}}
+hash	0 af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+hash	1 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213
+hash	5 b40b44dfd97e7a84a996a91af8b85188c66c126940ba7aad2e7ae6b385402aa2
+hash	1024 42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7
+hash	1025 d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444
+hash	65536 68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe
+hash	300001 ac69f8086484814f8b5062bcaa846bde9011e3f931eaa83275c85c4d7f435f10
+environment	c19616727a7e5af3a4860253337fa72c

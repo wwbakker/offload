@@ -1,0 +1,81 @@
+namespace offload
+
+/// Run the service until it is told to end. Ends at once when there is one already.
+pub fn serve(here: Here)
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random,
+        std.sys.Threads, std.sys.Signals, std.sys.Poll, Sockets,
+    }
+    fails { Failure }
+{
+    let places = here.places
+    let folder = "${places.state} could not be used"
+    doing(folder, try make_private(places))?
+    // Not emptied before it is known to be this one's.
+    let lock = doing(folder, try std.sys.Fs.open(places.lock(), .Append))?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !doing(folder, try try_lock(lock))? {
+        say("the service runs already")
+        return
+    }
+    // For a person who looks for it.
+    doing(folder, try std.sys.Fs.truncate(lock, 0))?
+    doing(folder, try std.sys.Fs.write_all(lock, std.bytes.of_str("${std.sys.Process.pid()}\n")))?
+    // Before there is any other thread, so that none of them is told instead.
+    let signals = doing("signals could not be listened for", try std.sys.Signals.open([.Int, .Term, .Hup]))?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let service = doing("${places.cache} could not be used", try Service.new(here))?
+    defer service.release()
+    service.take_over()
+    service.clean()
+
+    let socket = places.socket()
+    let listening = "$socket could not be listened on"
+    // One that is there is of a service that is gone: this one has the lock.
+    if std.sys.Fs.exists(socket) ?? false { doing(listening, try std.sys.Fs.remove(socket))? }
+    let listener = doing(listening, try std.sys.Unix.listen(socket, 128))?
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = doing(listening, try std.sys.Poll.open())?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let watched = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+    }
+    doing(listening, watched)?
+    say("serving with ${slots_of(here)} slots")
+    let _ = service.hand_out(true, { move work =>
+        let Work { service, .. } = move work
+        listen_to_others(service)
+        service.release()
+    })
+    // From here on others have the service too, so it only ends with this program.
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .None)
+        if waited is .Err(error) {
+            say("$listening: ${error.kind}")
+            service.close(1)
+        }
+        while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { service.close(0) }
+        let is_called = events.any({ event => event.token.raw == 0 })
+        if !is_called { continue }
+        match try std.sys.Unix.accept(listener) {
+            .Ok(caller) => {
+                let link = Link.over(move caller)
+                service.hand_out_link(move link, false)
+            }
+            .Err(error) => {
+                say("a caller could not be heard: ${error.kind}")
+                sleep_ms(100)
+            }
+        }
+    }
+}
+
+/// It has what jobs said, and the way to give this machine work.
+priv fn make_private(places: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(places.jobs())?
+    let folder = std.sys.Fs.open(places.state, .Read)?
+    defer std.sys.Fs.close_quiet(move folder)
+    std.sys.set_file_mode(folder, 0o700)?
+}

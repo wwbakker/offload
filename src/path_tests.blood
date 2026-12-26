@@ -1,0 +1,20 @@
+namespace offload
+
+test "a path is taken apart and put together" {
+    assert at("/a", "b/c") == "/a/b/c"
+    assert at("/a", "/b") == "/b"
+    assert at("/a", "") == "/a"
+    assert folder_of("a/b/c") == "a/b" && folder_of("a") == "" && folder_of("/a") == "/"
+    assert name_in("a/b") == "b" && name_in("a") == "a"
+    assert folders_of("a/b/c") == ["a/b", "a"]
+    assert plain("./a//b/./c") == "a/b/c" && plain(".") == "" && plain("/a/") == "/a"
+}
+
+test "a name that begins alike is not in the folder" {
+    assert is_in("a/b", "a") && is_in("a", "a") && !is_in("ab", "a") && !is_in("a", "a/b")
+}
+
+test "a place is inside and more than the folder itself" {
+    assert is_a_place("a/b") && is_a_place("./a")
+    assert !is_a_place("../a") && !is_a_place("/a") && !is_a_place("a/../b") && !is_a_place(".") && !is_a_place("")
+}

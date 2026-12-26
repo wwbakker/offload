@@ -1,0 +1,38 @@
+namespace offload
+
+test "the machines that are there are known and whose they are" {
+    let status = "{\"BackendState\": \"Running\",
+        \"Self\": {\"DNSName\": \"desk.x.ts.net.\", \"OS\": \"linux\", \"UserID\": 1, \"TailscaleIPs\": [\"100.1.1.1\", \"fd7a::1\"]},
+        \"Peer\": {
+            \"a\": {\"DNSName\": \"mac.x.ts.net.\", \"OS\": \"macOS\", \"UserID\": 1, \"TailscaleIPs\": [\"100.1.1.2\"], \"Online\": true},
+            \"b\": {\"DNSName\": \"off.x.ts.net.\", \"OS\": \"linux\", \"UserID\": 1, \"TailscaleIPs\": [\"100.1.1.3\"], \"Online\": false},
+            \"c\": {\"DNSName\": \"phone.x.ts.net.\", \"OS\": \"iOS\", \"UserID\": 1, \"TailscaleIPs\": [\"100.1.1.4\"], \"Online\": true},
+            \"d\": {\"DNSName\": \"tagged.x.ts.net.\", \"OS\": \"linux\", \"UserID\": 1, \"Tags\": [\"tag:s\"], \"TailscaleIPs\": [\"100.1.1.5\"], \"Online\": true},
+            \"e\": {\"DNSName\": \"friend.y.ts.net.\", \"OS\": \"linux\", \"UserID\": 2, \"TailscaleIPs\": [\"100.1.1.6\"], \"Online\": true}}}"
+    let .Some(net) = parse_status(std.bytes.of_str(status)) else { assert false; return }
+    assert net.name == "desk" && net.owner == .Some(1) && net.addresses.len() == 2
+    let peers = ["${peer.name} ${peer.is_own}" for peer in net.peers]
+    assert peers == ["friend false", "mac true", "tagged false"]
+}
+
+test "two machines with a tag are not of the same person" {
+    let node = "\"UserID\": 1, \"Tags\": [\"tag:s\"], \"OS\": \"linux\", \"Online\": true, \"TailscaleIPs\": [\"100.1.1.1\"]"
+    let status = "{\"BackendState\": \"Running\", \"Self\": {\"DNSName\": \"a.\", $node}, \"Peer\": {\"b\": {\"DNSName\": \"b.\", $node}}}"
+    let .Some(net) = parse_status(std.bytes.of_str(status)) else { assert false; return }
+    assert net.owner is .None && !net.peers[0].is_own
+}
+
+priv fn who_with(tags: str) -> Option<Who> {
+    parse_who(std.bytes.of_str("{\"Node\": {\"Name\": \"mac.x.ts.net.\", \"User\": 1, \"Tags\": $tags}, \"UserProfile\": {\"LoginName\": \"me@example.com\"}}"))
+}
+
+test "a caller is a person or a tag" {
+    assert who_with("null") == .Some(Who { machine: "mac", names: ["me@example.com"], owner: .Some(1) })
+    assert who_with("[\"tag:ci\"]") == .Some(Who { machine: "mac", names: ["tag:ci"], owner: .None })
+}
+
+test "a network that is off is none" {
+    assert parse_status(b"{\"BackendState\": \"Stopped\", \"Self\": {\"DNSName\": \"\", \"UserID\": 0}}") is .None
+    assert parse_status(b"not json") is .None
+    assert parse_status(b"") is .None
+}

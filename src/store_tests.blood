@@ -1,0 +1,89 @@
+namespace offload
+
+priv fn a_file(path: str, hash: str, mode: u32) -> Entry {
+    Entry { path: path.clone(), mode, modified: 5, included: false, content: .File(hash.clone()) }
+}
+
+priv fn a_link(path: str, target: str) -> Entry {
+    Entry { path: path.clone(), mode: 0o777, modified: 5, included: false, content: .Link(target.clone()) }
+}
+
+priv fn put_text(store: Store, text: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let adding = store.add()?
+    let written = try adding.write(std.bytes.of_str(text))
+    if written is .Err(error) {
+        adding.drop()
+        fail error.clone()
+    }
+    store.keep(move adding)?
+}
+
+test "what was kept is laid out with its own rights" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = Store.in_folder(at(dir.path(), "store"))?
+        let hash = put_text(store, "content")?
+        assert store.has(hash)?
+        assert !store.has(std.text.repeat("0", 64))?
+        let outside = try store.has("../../etc/passwd")
+        assert outside is .Err(_)
+
+        let to = at(dir.path(), "out")
+        store.lay_out([a_file("a/run", hash, 0o755), a_file("same", hash, 0o444), a_link("a/link", "run")], false, to)?
+        assert std.sys.Fs.read_text(at(to, "a/link"))? == "content"
+        assert std.sys.Fs.lstat(at(to, "a/run"))?.mode & 0o777 == 0o755
+        let same = std.sys.Fs.lstat(at(to, "same"))?
+        assert same.mode & 0o777 == 0o444
+        assert seconds_of(same.modified) == BUILD_TIME
+        assert hash_of(at(to, "same"))? == hash
+        store.clean()?
+        assert store.has(hash)?
+    }
+}
+
+test "a link never leads a file out of the folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = Store.in_folder(at(dir.path(), "store"))?
+        let hash = put_text(store, "x")?
+        std.sys.Fs.make_dir_all(at(dir.path(), "elsewhere"))?
+        let laid = try store.lay_out([a_link("a", "../elsewhere"), a_file("a/b", hash, 0o644)], false, at(dir.path(), "out"))
+        assert laid is .Err(_)
+        assert !is_there(at(dir.path(), "elsewhere/b"))
+    }
+}
+
+test "a file has the hash the Rust version gave it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = at(dir.path(), "file")
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text("tests/said.tsv")?.lines() {
+            let part = line.split_once("\t")?
+            if part.before == "environment" { assert name_of_environment("FROM alpine\nWORKDIR /work\n") == part.after }
+            if part.before != "hash" { continue }
+            let given = part.after.split_once(" ")?
+            let bytes: Vec<u8> = [(i % 251).to_u8() for i in 0..std.text.parse_u64(given.before)?]
+            write_file(path, bytes)?
+            assert hash_of(path)? == given.after
+            seen += 1
+        }
+        assert seen == 7
+    }
+}
+
+test "a link never leads another out of the folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = Store.in_folder(at(dir.path(), "store"))?
+        let outside = at(dir.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let went = try store.lay_out([a_link("a", outside), a_link("a/b", "x")], false, at(dir.path(), "out"))
+        assert went is .Err(_)
+        assert names_in(outside).is_empty()
+    }
+}

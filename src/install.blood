@@ -1,0 +1,132 @@
+namespace offload
+
+// Having the service run from login on, by what the system has for that: systemd on Linux, launchd on macOS.
+
+/// What of the environment the service needs as it is here. The system starts it with little of its own, and often
+/// without the folder `podman` is in.
+priv fn passed_on() -> Vec<str> {
+    ["PATH", HOME_VARIABLE, RUNTIME_VARIABLE, TAILSCALE_VARIABLE, "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]
+}
+
+/// What is written for the system.
+pub struct Unit { name: str, program: str, env: Vec<Variable>, log: str }
+
+/// The program that is installed, if one is.
+pub fn installed_program(places: Places) -> Option<str> needs { std.sys.Fs } {
+    if text_of(places.installed()) is .Some(path) { .Some(path.trim_end().clone()) } else { .None }
+}
+
+/// Install this program as the service, in place of what runs now.
+pub fn install_service(here: Here) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sockets, Local } fails { Failure } {
+    let places = here.places
+    let env: Vec<Variable> = []
+    for name in passed_on() { if value_of(here.variables, name) is .Some(value) { env.push(Variable { name: name.clone(), value: value.clone() }) } }
+    let unit = Unit {
+        name: unit_name(here),
+        program: doing("this program could not be found", try std.sys.Process.self_path())?,
+        env,
+        log: places.log(),
+    }
+    retire(places)?
+    let file = unit_file(here)
+    let writing = "$file could not be written"
+    doing(writing, try std.sys.Fs.make_dir_all(places.state))?
+    doing(writing, try std.sys.Fs.make_dir_all(folder_of(file)))?
+    doing(writing, try write_text(file, if std.os.macos() { launchd_agent(unit) } else { systemd_unit(unit) }))?
+    if std.os.macos() {
+        // What was there before is still known as it was, and may be nothing.
+        let _ = try tell("launchctl", ["bootout", target(unit.name)?])
+        tell("launchctl", ["bootstrap", domain()?, file.clone()])?
+    } else {
+        tell("systemctl", ["--user", "daemon-reload"])?
+        tell("systemctl", ["--user", "enable", unit.name.clone()])?
+    }
+    doing(writing, try write_text(places.installed(), "${unit.program}\n"))?
+    let link = reach(here, .Own)?
+    link.close()
+    say("the service runs, and starts again when you log in: $file")
+}
+
+/// Undo what `install` did. A job that is run later starts a service by itself again.
+pub fn uninstall_service(here: Here) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, Local } fails { Failure } {
+    let places = here.places
+    let file = unit_file(here)
+    if !is_there(file) && installed_program(places) is .None {
+        say("the service is not installed")
+        return
+    }
+    retire(places)?
+    if std.os.macos() {
+        // It is not known when it could not be started.
+        let _ = try tell("launchctl", ["bootout", target(unit_name(here))?])
+    } else if is_there(file) {
+        tell("systemctl", ["--user", "disable", "--now", unit_name(here)])?
+    }
+    for path in [file, places.installed()] {
+        if is_there(path) { doing("$path could not be removed", try std.sys.Fs.remove(path))? }
+    }
+    if !std.os.macos() { tell("systemctl", ["--user", "daemon-reload"])? }
+    say("the service is not installed any more")
+}
+
+/// Have the system start what is installed.
+pub fn start_installed(here: Here) needs { std.sys.Process } fails { Failure } {
+    if std.os.macos() { tell("launchctl", ["kickstart", target(unit_name(here))?])? } else { tell("systemctl", ["--user", "start", unit_name(here)])? }
+}
+
+/// The value a variable has in an environment.
+pub fn value_of(variables: Vec<str>, name: str) -> Option<str> {
+    for variable in variables { if variable.starts_with("$name=") { return .Some(variable[name.len() + 1..].clone()) } }
+    .None
+}
+
+/// A second service, with a place of its own, has a name of its own.
+priv fn unit_name(here: Here) -> str {
+    if value_of(here.variables, HOME_VARIABLE) is .Some(home) { "offload-${hash_of_text(home)[0..16]}" } else { "offload" }
+}
+
+priv fn unit_file(here: Here) -> str {
+    let home = value_of(here.variables, "HOME") ?? ""
+    let name = unit_name(here)
+    if std.os.macos() { return at(home, "Library/LaunchAgents/$name.plist") }
+    let config = value_of(here.variables, "XDG_CONFIG_HOME") ?? ""
+    at(if config.starts_with("/") { config } else { at(home, ".config") }, "systemd/user/$name.service")
+}
+
+/// Where launchd has what a person runs while logged in.
+priv fn domain() -> str needs { std.sys.Process } fails { Failure } {
+    "gui/${doing("the user could not be asked for", try run_to_end(command("id", ["-u"])))?.text()}"
+}
+
+priv fn target(name: str) -> str needs { std.sys.Process } fails { Failure } { "${domain()?}/$name" }
+
+priv fn tell(program: str, args: Vec<str>) needs { std.sys.Process } fails { Failure } {
+    let ran = doing("$program could not be started", try run_to_end(command(program, args)))?
+    if !ran.is_fine() { fail Failure.Runtime { doing: "telling the system about the service", said: "$program: ${ran.errors}" } }
+}
+
+pub fn systemd_unit(unit: Unit) -> str {
+    let env = ""
+    for one in unit.env { env.push("Environment=${in_systemd("${one.name}=${one.value}")}\n") }
+    // A dollar means a variable in a command only.
+    let program = in_systemd(unit.program).replace("$$", "$$$$")
+    let log = unit.log.replace("%", "%%")
+    // Only the service itself is told to end: it ends its jobs. One that is told to by a newer program is done.
+    "[Unit]\nDescription=offload: runs jobs in containers\n\n[Service]\nExecStart=$program serve\n${env}Restart=on-failure\nKillMode=mixed\nTimeoutStopSec=30\nStandardOutput=append:$log\nStandardError=append:$log\n\n[Install]\nWantedBy=default.target\n"
+}
+
+priv fn in_systemd(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")}\"" }
+
+pub fn launchd_agent(unit: Unit) -> str {
+    let env = ""
+    for one in unit.env { env.push("    <key>${in_xml(one.name)}</key>${xml_string(one.value)}\n") }
+    let log = xml_string(unit.log)
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    let what = "  <key>Label</key>${xml_string(unit.name)}\n  <key>ProgramArguments</key><array>${xml_string(unit.program)}<string>serve</string></array>\n  <key>EnvironmentVariables</key>\n  <dict>\n$env  </dict>\n"
+    let when = "  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n  <key>ExitTimeOut</key><integer>30</integer>\n"
+    "$head$what$when  <key>StandardOutPath</key>$log\n  <key>StandardErrorPath</key>$log\n</dict>\n</plist>\n"
+}
+
+priv fn xml_string(text: str) -> str { "<string>${in_xml(text)}</string>" }
+
+priv fn in_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

@@ -1,0 +1,154 @@
+namespace offload
+
+// One job in the service, from the files that were sent to the results that are kept.
+
+/// How long there is nothing said of waiting for another build.
+const QUIET_FOR_NS: u64 = 2_000_000_000
+/// How often a turn to build is tried for.
+const TURN_EVERY_MS: u64 = 50
+
+pub struct Job {
+    summary: Summary
+    stands: Stands = .Now(.Waiting)
+    /// How often it was asked to end.
+    stops: u64 = 0
+    /// What is still needed of it while it waits.
+    spec: Option<Spec> = .None
+    /// How many it was last told go before it.
+    told: Option<u64> = .None
+}
+
+pub fn Job.has_ended(job: Job) -> bool { job.stands is .Over(_) }
+
+/// The folders of one job.
+pub struct Folders { all: str }
+
+pub fn Folders.summary(folders: Folders) -> str { at(folders.all, "job.json") }
+
+pub fn Folders.journal(folders: Folders) -> str { at(folders.all, "journal") }
+
+/// What the project has, and what a build may read.
+pub fn Folders.source(folders: Folders) -> str { at(folders.all, "source") }
+
+/// What only the job may read.
+pub fn Folders.included(folders: Folders) -> str { at(folders.all, "included") }
+
+pub fn Folders.of(folders: Folders, entry: Entry) -> str {
+    at(if entry.included { folders.included() } else { folders.source() }, entry.path)
+}
+
+/// The files are for the job only. What it said stays for a while.
+pub fn Folders.remove_files(folders: Folders) needs { std.sys.Fs, std.sys.Stdio } {
+    for folder in [folders.source(), folders.included()] {
+        let removed = try std.sys.Fs.remove_tree(folder)
+        if removed is .Err(error) { std.sys.Stdio.eprintln("$folder is left: ${error.kind}") }
+    }
+}
+
+/// What a job's container is called.
+pub fn container_name(id: str) -> str { "offload-$id" }
+
+/// Run a job to its end. That it was stopped, or could not be run, is an end like any other.
+pub fn run_job(service: Service, id: str, spec: Spec) -> Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    try { .Exited(execute(service, id, spec)?) } catch {
+        Failure.Stopped => .Stopped
+        failure => .Failed("$failure")
+    }
+}
+
+priv fn check(service: Service, id: str) fails { Failure } { if service.stops_of(id) > 0 { fail Failure.Stopped } }
+
+/// Say that it is in another phase now.
+priv fn enter(service: Service, id: str, phase: Phase, event: Event) needs { std.sys.Fs } fails { Failure } {
+    service.set_phase(id, phase)
+    doing("the journal could not be written", try write_event(service.journals, service.folders(id).journal(), event))?
+}
+
+priv fn execute(service: Service, id: str, spec: Spec) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Failure }
+{
+    check(service, id)?
+    enter(service, id, .Preparing, .Preparing)?
+    let runtime = Runtime.find(service.here)?
+    let image = environment(service, id, spec, runtime)?
+    check(service, id)?
+    service.note_use(image.id)
+    let name = container_name(id)
+    runtime.create(Creating {
+        image: image.id.clone(),
+        name: name.clone(),
+        arch: spec.arch.clone(),
+        workdir: at(image.workdir, spec.inside),
+        env: spec.env.clone(),
+        command: spec.command.clone(),
+    })?
+    let ended = try in_container(service, id, spec, runtime, image, name)
+    runtime.remove_container(name)
+    ended?
+}
+
+/// Have the environment built, or found as it was built before.
+priv fn environment(service: Service, id: str, spec: Spec, runtime: Runtime) -> Image
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Failure }
+{
+    let folders = service.folders(id)
+    let building = Building {
+        dockerfile: at(folders.all, "Dockerfile"),
+        context: folders.source(),
+        id_file: at(folders.all, "image"),
+        arch: spec.arch.clone(),
+    }
+    doing("the Dockerfile could not be written", try write_text(building.dockerfile, spec.environment))?
+    let turns = service.here.places.turns()
+    let locking = "${at(turns, name_of_environment(spec.environment))} could not be locked"
+    let turn = doing(locking, try turn_file(turns, spec.environment))?
+    defer std.sys.Fs.close_quiet(move turn)
+    let since = std.sys.Clock.now()
+    let is_said = false
+    while !doing(locking, try try_lock(turn))? {
+        check(service, id)?
+        if !is_said && std.sys.Clock.now().saturating_sub(since) > QUIET_FOR_NS {
+            is_said = true
+            service.hear(id, .Stderr, b"offload: waiting for another job that builds the same environment\n")
+        }
+        sleep_ms(TURN_EVERY_MS)
+    }
+    check(service, id)?
+    runtime.build(
+        building,
+        { bytes => if spec.verbose { service.hear(id, .Stderr, bytes) } },
+        { => service.stops_of(id) },
+    )?
+}
+
+priv fn in_container(service: Service, id: str, spec: Spec, runtime: Runtime, image: Image, name: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Failure }
+{
+    let folders = service.folders(id)
+    runtime.put(name, spec.entries, image, { entry => folders.of(entry) })?
+    check(service, id)?
+    enter(service, id, .Running, .Started)?
+    let code = runtime.start(name, { kind, bytes => service.hear(id, kind, bytes) }, { => service.stops_of(id) })?
+    check(service, id)?
+    for path in spec.out { keep_result(service, id, runtime, name, at(image.workdir, path), path)? }
+    code
+}
+
+priv fn keep_result(service: Service, id: str, runtime: Runtime, name: str, from: str, path: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let journal = service.folders(id).journal()
+    let begun = false
+    let there = try runtime.take(name, from, { bytes => try {
+        if !begun {
+            begun = true
+            write_event(service.journals, journal, .Result(folder_of(path)))?
+        }
+        write_journal(service.journals, journal, .Chunk, bytes)?
+    } })
+    let writing = "$path could not be kept"
+    if begun { doing(writing, try write_journal(service.journals, journal, .Chunk, b""))? }
+    if !there? { doing(writing, try write_event(service.journals, journal, .NoResult(path.clone())))? }
+}

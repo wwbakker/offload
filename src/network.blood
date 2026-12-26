@@ -1,0 +1,111 @@
+namespace offload
+
+// Taking jobs from other machines, over Tailscale and nothing else.
+
+/// Tailscale can start later than the service, and a person can decide to share later.
+const TRY_AGAIN_MS: u64 = 5000
+/// How long a caller can be silent while it says what it wants. In seconds.
+const SILENCE: i64 = 120
+
+/// Listen for as long as the service runs, whenever this machine is shared.
+pub fn listen_to_others(service: Service)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads, Sockets }
+{
+    let said = ""
+    while true {
+        if own_address(service.here) is .Some(ip) {
+            let address = std.sys.SocketAddr.from_ip(ip, PORT)
+            let opened = try std.sys.Net.listen(address, std.sys.ListenOptions {})
+            let problem = match move opened {
+                .Ok(listener) => {
+                    std.sys.Stdio.eprintln("offload: taking jobs of other machines on ${address.text()}")
+                    said = ""
+                    let problem = take_from(listener, service)
+                    std.sys.Net.close_quiet(move listener)
+                    problem
+                }
+                .Err(error) => error
+            }
+            let line = "offload: ${address.text()} cannot be listened on: ${problem.kind}"
+            if line != said {
+                std.sys.Stdio.eprintln(line)
+                said = line
+            }
+        }
+        sleep_ms(TRY_AGAIN_MS)
+    }
+}
+
+/// Where this machine is in its network, when it is shared.
+priv fn own_address(here: Here) -> Option<std.sys.IpAddr> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !MachineConfig.read(here.places).shared { return .None }
+    if read_tailnet(here) is .Some(net) { (try net.addresses.get(0)).ok() } else { .None }
+}
+
+/// Answers why it could not go on.
+priv fn take_from(listener: std.os.Fd, service: Service) -> std.sys.IoError
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads, Sockets }
+{
+    loop {
+        match try std.sys.Net.accept(listener) {
+            .Ok(caller) => {
+                let link = Link.over(move caller)
+                service.hand_out_link(move link, true)
+            }
+            // Of that one caller.
+            .Err(error) => if error.kind != .Other(std.os.ECONNABORTED) { return error }
+        }
+    }
+}
+
+/// Have a caller answered apart from this.
+pub fn Service.hand_out_link(service: Service, move link: Link, is_from_elsewhere: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads, Sockets }
+{
+    match move service.hand_out(Calling { link: move link, is_from_elsewhere }, { move work =>
+        let Work { service, what } = move work
+        let Calling { link, is_from_elsewhere } = move what
+        // A caller that is gone is no problem of the service: its job goes on.
+        let _ = try { if is_from_elsewhere { answer_other(service, mut link)? } else { service.answer(.Own, mut link)? } }
+        link.close()
+        service.release()
+    }) {
+        .Some(refused) => {
+            let Calling { link, .. } = move refused
+            link.close()
+        }
+        .None => {}
+    }
+}
+
+priv linear struct Calling { link: Link, is_from_elsewhere: bool }
+
+priv fn answer_other(service: Service, mut link: Link)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Threads, Sockets } fails { Unheard }
+{
+    keep_alive(link.fd)?
+    wait_at_most(link.fd, SILENCE)?
+    // Before anything it says is read.
+    match admitted(service.here, peer_of(link.fd)?) {
+        .Ok(caller) => service.answer(caller, mut link)?
+        .Err(why) => link.send(Welcome { protocol: PROTOCOL, build: "", idle: false, turned_away: .Some(why.clone()) })?
+    }
+}
+
+priv fn admitted(here: Here, from: std.sys.SocketAddr) -> Reply<Caller> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let config = MachineConfig.read(here.places)
+    if !config.shared { return .Err("it does not take jobs of other machines") }
+    let .Some(net) = read_tailnet(here) else { return .Err("it cannot ask Tailscale who calls") }
+    // Any user of this machine could do that. The service's own user has the socket.
+    if net.addresses.contains(from.ip()) { return .Err("it was called from itself") }
+    let .Some(who) = who_is(here, from) else { return .Err("it does not know who calls") }
+    let is_owner = !(net.owner is .None) && who.owner == net.owner
+    if !is_owner && !is_allowed(config.allow, who) {
+        return .Err("it does not let you in: its owner can, with allow in machine.toml")
+    }
+    .Ok(.Elsewhere { machine: who.machine.clone(), names: who.names.clone(), is_owner })
+}
+
+pub fn is_allowed(allow: Vec<str>, who: Who) -> bool {
+    who.names.any { name => allow.any { allowed => std.text.ascii_lower_str(allowed) == std.text.ascii_lower_str(name) } }
+}

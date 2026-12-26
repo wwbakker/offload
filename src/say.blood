@@ -1,0 +1,4 @@
+namespace offload
+
+/// Say something to the person, apart from what the job says.
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("offload: $line") }

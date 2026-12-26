@@ -1,0 +1,235 @@
+namespace offload
+
+// Two machines on this one, `desk` and `mac`, each with an address of its own and a Tailscale that is only a script.
+// That takes addresses that macOS does not have by itself.
+
+struct Person { number: u64, login: str }
+
+priv fn me() -> Person { Person { number: 1, login: "me@example.com" } }
+
+priv fn a_friend() -> Person { Person { number: 2, login: "friend@example.com" } }
+
+linear struct Pair { desk: Machinery, mac: Machinery }
+
+fn Pair.end(move pair: Pair) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Pair { desk, mac } = move pair
+    desk.end()
+    mac.end()
+}
+
+priv fn a_node(name: str, user: u64, address: str) -> str {
+    "{\"DNSName\": \"$name.x.ts.net.\", \"OS\": \"linux\", \"UserID\": $user, \"TailscaleIPs\": [\"$address\"], \"Online\": true}"
+}
+
+/// `desk` is of `who`, and `mac` is mine.
+priv fn a_pair(who: Person, desk_config: str, mac_config: str) -> Pair
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { Wrong }
+{
+    let desk = Machinery.new(1)?
+    let mac = match move (try Machinery.new(1)) {
+        .Ok(mac) => move mac
+        .Err(wrong) => { desk.end(); fail move wrong }
+    }
+    let pair = Pair { desk: move desk, mac: move mac }
+    let ready = try make_ready(pair, who, desk_config, mac_config)
+    if ready is .Err(wrong) { pair.end(); fail wrong.clone() }
+    pair
+}
+
+priv fn make_ready(pair: Pair, who: Person, desk_config: str, mac_config: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { Wrong }
+{
+    // Each test is a program of its own, and so has addresses of its own.
+    let pid = std.sys.Process.pid().to_u64()
+    let start = "127.${100 + pid / 256 % 100}.${pid % 256}"
+    let desk = a_node("desk", who.number, "$start.1")
+    let mac = a_node("mac", me().number, "$start.2")
+    pretend_tailscale(pair.desk, who, desk, mac)?
+    pretend_tailscale(pair.mac, who, mac, desk)?
+    pair.desk.configure(desk_config)?
+    pair.mac.configure(mac_config)?
+    // Its service is there before anybody calls.
+    expect(pair.mac.told(["list", "--on", "here"])?.is_fine(), "mac has no service")?
+    if !mac_config.contains("shared = true") { return }
+    let address = fine("an address", try std.sys.SocketAddr.parse("$start.2:$PORT"))?
+    for _ in 0..500 {
+        let connected = try std.sys.Net.connect(address, .None)
+        if move connected is .Ok(fd) { std.sys.Net.close_quiet(move fd); return }
+        sleep_ms(50)
+    }
+    fail Wrong { what: "mac does not listen: ${text_of(at(pair.mac.home.path(), "state/service.log")) ?? ""}" }
+}
+
+priv fn pretend_tailscale(machinery: Machinery, who: Person, own: str, other: str) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let home = machinery.home.path()
+    let status = "{\"BackendState\": \"Running\", \"Self\": $own, \"Peer\": {\"other\": $other}}"
+    let caller = "{\"Node\": {\"Name\": \"desk.x.ts.net.\", \"User\": ${who.number}}, \"UserProfile\": {\"LoginName\": \"${who.login}\"}}"
+    fine("status", try write_text(at(home, "status"), status))?
+    fine("whois", try write_text(at(home, "whois"), caller))?
+    a_script(at(home, "tailscale"), "exec cat '$home'/$$1")?
+}
+
+@target(os: "linux") @tag("program") @tag("containers") @timeout(ms: 120000)
+test "a job runs on the other machine as it would here" {
+    provide { std.sys.Host } {
+        let pair = a_pair(me(), "slots = 0", "slots = 2\nshared = true")?
+        let went = try as_it_would_here(pair)
+        pair.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn as_it_would_here(pair: Pair) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let config = "image = \"$IMAGE\"\n[files]\ninclude = [\".secret\"]\n"
+    let dir = a_project([("offload.toml", config), ("source", "from desk"), (".secret", "very secret")])?
+    defer dir.close_quiet()
+    let script = "cat source .secret; echo $$NAME; echo made > result; exit 3"
+    let done = pair.desk.ran(dir.path(), ["--out", "result", "--env", "NAME=value", "--", "sh", "-c", script])?
+    expect(code(done) == 3 && done.text() == "from deskvery secretvalue" && done.errors.contains("on mac"), heard_of(done))?
+    let jobs = pair.mac.list()?
+    expect(jobs.len() == 1 && jobs[0].stands == "exit 3", "mac did not have it")?
+    let id = jobs[0].id
+    let result = at(dir.path(), "$RESULTS_DIR/$id/result")
+    expect(text_of(result) == .Some("made\n"), "the result is not there")?
+    // Where it is, is found out, and its results come back to the project from anywhere.
+    fine("result", try std.sys.Fs.remove(result))?
+    let again = pair.desk.told(["logs", id.clone()])?
+    expect(code(again) == 3 && again.text() == done.text() && text_of(result) == .Some("made\n"), heard_of(again))?
+    let listed = pair.desk.told(["list"])?.text()
+    expect(listed.starts_with("$id  mac  exit 3"), listed)?
+    let found = fine("grep", try run_to_end(command("grep", ["-r", "very secret", pair.mac.home.path()])))?
+    expect(found.text() == "", "it is kept there")?
+    // This one says itself that it takes nothing.
+    let refused = pair.desk.ran(dir.path(), ["--on", "desk", "--", "true"])?
+    expect(code(refused) == 125 && refused.errors.contains("takes no jobs"), heard_of(refused))?
+}
+
+@target(os: "linux") @tag("program") @tag("containers") @timeout(ms: 120000)
+test "a job goes where there is room, and goes on without its caller" {
+    provide { std.sys.Host } {
+        let pair = a_pair(me(), "slots = 1", "slots = 1\nshared = true")?
+        let went = try where_there_is_room(pair)
+        pair.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+/// The job that runs on a machine, once there is one.
+priv fn runs_on(pair: Pair, machine: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Wrong } {
+    for _ in 0..500 {
+        for line in pair.desk.told(["list", "--on", machine.clone()])?.text().lines() {
+            if line.contains("running") { return line.split(" ")[0].clone() }
+        }
+        sleep_ms(50)
+    }
+    fail Wrong { what: "nothing runs on $machine" }
+}
+
+priv fn where_there_is_room(pair: Pair) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let first = pair.desk.start(dir.path(), a_job(LASTS))?
+    let went = try then_on_mac(pair, dir.path())
+    let _ = try pair.desk.told(["stop", (try runs_on(pair, "here")).ok() ?? ""])
+    let done = ended_after(went, move first, "stopped here")?
+    went?
+    expect(code(done) == 130, heard_of(done))?
+    // For the next service there to clean up.
+    expect(pair.mac.told(["list", "--on", "here"])?.is_fine(), "mac has no service any more")?
+}
+
+priv fn then_on_mac(pair: Pair, dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    // Here, as both are free.
+    let _ = runs_on(pair, "here")?
+    let second = pair.desk.start(dir, a_job(LASTS))?
+    let there = try runs_on(pair, "mac")
+    let shown = try pair.desk.told(["machines"])
+    std.sys.IoChild.abort(move second)
+    let id = there?
+    expect(shown?.text().split("0 of 1 slots free").len() == 3, "it says there is room")?
+    expect(pair.desk.told(["stop", id.clone()])?.is_fine(), "it is not stopped")?
+    expect(code(pair.desk.told(["logs", id.clone()])?) == 130, "it is not said to be stopped")?
+    expect(pair.desk.containers(id)? == "", "its container is left")?
+
+    // As does a Ctrl-C, over there.
+    let third = pair.desk.start(dir, a_job(LASTS))?
+    let told = try { let _ = runs_on(pair, "mac")?; interrupt(third)? }
+    let done = ended_after(told, move third, "after a Ctrl-C")?
+    told?
+    expect(code(done) == 130, heard_of(done))?
+    let stopped = [row.id.clone() for row in pair.mac.list()? if row.stands == "stopped"]
+    expect(stopped.len() == 2, "it is not stopped there")?
+
+    // When it is gone, what waits for it is told.
+    let last = pair.desk.start(dir, a_job(LASTS))?
+    let killed = try { let _ = runs_on(pair, "mac")?; pair.mac.kill_service("-KILL")? }
+    let done = ended_after(killed, move last, "its machine is gone")?
+    killed?
+    expect(code(done) == 125, heard_of(done))?
+    let shown = pair.desk.told(["machines"])?.text()
+    expect(shown.contains("does not answer"), shown)?
+}
+
+@target(os: "linux") @tag("program") @tag("containers") @timeout(ms: 120000)
+test "jobs that start together do not all choose the same machine" {
+    provide { std.sys.Host } {
+        let pair = a_pair(me(), "slots = 2", "slots = 2\nshared = true")?
+        let went = try spread(pair)
+        pair.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn spread(pair: Pair) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let jobs = [try pair.desk.start(dir.path(), a_job("sleep 1")) for _ in 0..4]
+    let went: Vec<Result<Ran, Wrong>> = []
+    for job in move jobs { went.push(try ended_if(move job, "as it slept")) }
+    for one in went { expect(one is .Ok(ran) && ran.is_fine(), "one did not run")? }
+    expect(pair.mac.list()?.len() == 2, "mac has ${pair.mac.list()?.len()}")?
+}
+
+@target(os: "linux") @tag("program") @tag("containers") @timeout(ms: 120000)
+test "who is not let in gets nothing, and who is sees only what is theirs" {
+    provide { std.sys.Host } {
+        let pair = a_pair(a_friend(), "slots = 0", "slots = 2\nshared = true")?
+        let went = try let_in(pair)
+        pair.end()
+        assert outcome_of(went) == ""
+    }
+}
+
+priv fn let_in(pair: Pair) needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let dir = a_project([])?
+    defer dir.close_quiet()
+    let hello = a_job("echo hello")
+    let on_mac: Vec<str> = ["--on", "mac"]
+    on_mac.append_cloned(hello)
+    let at_home: Vec<str> = ["--on", "here"]
+    at_home.append_cloned(hello)
+    expect(pair.mac.ran(dir.path(), at_home)?.is_fine(), "it does not run at home")?
+    let mine = pair.mac.list()?[0].id
+    let refused = pair.desk.ran(dir.path(), on_mac)?
+    expect(code(refused) == 125 && refused.errors.contains("does not let you in"), heard_of(refused))?
+    expect(code(pair.desk.told(["list", "--on", "mac"])?) == 125, "it sees the jobs")?
+
+    pair.mac.configure("slots = 2\nshared = true\nallow = [\"friend@example.com\"]")?
+    // Somebody else's machine is not given anything by itself.
+    expect(code(pair.desk.ran(dir.path(), hello)?) == 125, "it was given a job")?
+    expect(!pair.desk.told(["machines"])?.text().contains("mac"), "it is among the machines")?
+    let done = pair.desk.ran(dir.path(), on_mac)?
+    expect(done.is_fine() && done.text() == "hello", heard_of(done))?
+    let seen = pair.desk.told(["list", "--on", "mac"])?.text()
+    expect(seen.lines().len() == 1 && !seen.contains(mine), seen)?
+    for what in ["logs", "stop"] {
+        let answer = pair.desk.told([what.clone(), mine.clone(), "--on", "mac"])?
+        expect(code(answer) == 125 && answer.text() == "", heard_of(answer))?
+    }
+    pair.desk.configure("slots = 0\nuse = [\"mac\"]")?
+    expect(pair.desk.ran(dir.path(), hello)?.is_fine(), "it is not used")?
+
+    pair.mac.configure("slots = 2\nallow = [\"friend@example.com\"]")?
+    let refused = pair.desk.ran(dir.path(), on_mac)?
+    expect(refused.errors.contains("does not take jobs of other machines"), heard_of(refused))?
+}

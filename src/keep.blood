@@ -1,0 +1,21 @@
+namespace offload
+
+/// Something that is kept until there is too much.
+pub struct Kept {
+    name: str
+    size: u64
+    /// When it was last used, in seconds since 1970.
+    used: u64
+}
+
+/// The longest unused that no longer fit in `most`, but only those last used before `may_go_before`.
+pub fn too_much(move kept: Vec<Kept>, most: u64, may_go_before: u64) -> Vec<str> {
+    kept.sort_by { a, b => b.used.cmp(a.used) }
+    let total: u64 = 0
+    let gone: Vec<str> = []
+    for one in kept {
+        total = total.saturating_add(one.size)
+        if total > most && one.used < may_go_before { gone.push(one.name.clone()) }
+    }
+    gone
+}

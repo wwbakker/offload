@@ -1,0 +1,289 @@
+namespace offload
+
+// The caller's side of one job: what it is, and sending what the service does not have.
+
+/// How many of the names that were left out are said.
+const NAMED: u64 = 6
+const TOO_MUCH: str = "the service asks for what it has no need of"
+/// Rung when the job is over.
+const OVER: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// The job that was taken, and by which machine.
+priv struct Accepted { machine: Machine, id: str }
+
+/// What the thread that follows the job has.
+priv linear struct Running {
+    here: Here
+    on: Option<str>
+    spec: Spec
+    accepted: Shared<Mutex<Option<Accepted>>>
+    waker: std.sys.Waker
+}
+
+pub fn run(here: Here, args: RunArgs, move command: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Signals,
+        std.sys.Poll, Sockets, Local,
+    }
+    fails { Failure }
+{
+    for path in args.out { if !is_inside(path) { fail Failure.OutOutside(path.clone()) } }
+    let project = find_project(asked_by(args)?)?
+    let chosen = collect(project.root, project.config.files)?
+    if left_out_line(chosen.left_out) is .Some(line) { say(line) }
+    let spec = describe(here, args, move command, project, chosen)?
+
+    // Before there is another thread, so that this one is told of a Ctrl-C.
+    let listening = "Ctrl-C could not be listened for"
+    let signals = doing(listening, try std.sys.Signals.open([.Int, .Term, .Hup]))?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let poller = doing(listening, try std.sys.Poll.open())?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        doing(listening, try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)))?
+    }
+    let waker = doing(listening, try poller.waker(OVER))?
+    let none: Option<Accepted> = .None
+    let accepted = Shared.new_mutex(none)
+    defer Shared.release_mutex(move accepted)
+    let running = Running { here: here.clone(), on: args.on.clone(), spec: move spec, accepted: accepted.share(), waker: move waker }
+    match move std.sys.Thread.spawn(move running, { move running =>
+        let Running { here, on, spec, accepted, waker } = move running
+        let ended = try hand_over(here, on, spec, accepted)
+        Shared.release_mutex(move accepted)
+        waker.wake()
+        waker.release()
+        ended
+    }) {
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let Running { accepted: unused, waker, .. } = move arg
+            Shared.release_mutex(move unused)
+            waker.release()
+            fail Failure.Io { what: "the job could not be followed", problem: "${error.kind}" }
+        }
+        .Ok(thread) => {
+            let events: Vec<std.sys.PollEvent> = []
+            // Rung a moment before the thread has finished. To look at that only would be to wait once more for nothing.
+            while !thread.is_finished() && !events.any({ event => event.token == OVER }) {
+                let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(NS_PER_SECOND))
+                if waited is .Err(_) { break }
+                while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { stop_accepted(here, accepted) }
+            }
+            let ended = std.sys.Thread.join(move thread)
+            ended?
+        }
+    }
+}
+
+/// On Ctrl-C, stop the job that was taken. The service then says that it ended. Before there is one, only this program
+/// is there to end.
+priv fn stop_accepted(here: Here, accepted: view Shared<Mutex<Option<Accepted>>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sockets, Local }
+{
+    let job: Option<Accepted> = Shared.with_mutex(accepted, { mut accepted =>
+        // Still locked, so that the job is not said to be known on the way out.
+        if accepted is .None { std.sys.Process.exit(INTERRUPTED) }
+        accepted.clone()
+    })
+    let .Some(job) = job else { return }
+    let stopped = try stop(here, job.machine, job.id)
+    if stopped is .Err(failure) {
+        say("the job ${job.id} could not be stopped: $failure")
+        std.sys.Process.exit(INTERRUPTED)
+    }
+}
+
+/// Have the job run on some machine, and follow it to its end. Answers its exit code.
+priv fn hand_over(here: Here, on: Option<str>, spec: Spec, accepted: view Shared<Mutex<Option<Accepted>>>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, Sockets, Local } fails { Failure }
+{
+    let Picked { machine, choosing } = move pick(here, on, spec)?
+    if machine != .Own { say("on ${machine.name()}") }
+    let link = match move (try reach(here, machine)) {
+        .Ok(link) => move link
+        .Err(failure) => {
+            let_choose(move choosing)
+            fail move failure
+        }
+    }
+    let followed = try {
+        let id = submit(mut link, spec, move choosing)?
+        Shared.with_mutex(accepted, { mut accepted => accepted = .Some(Accepted { machine: machine.clone(), id: id.clone() }) })
+        // Only now can a Ctrl-C stop it, so only now may it run.
+        doing(TALKING, try link.send(Nothing {}))?
+        (id, follow(mut link, id, spec.root)?)
+    }
+    link.close()
+    let (id, ended) = followed?
+    match ended {
+        .Ended(outcome) => code_of(outcome)
+        .NobodyReads => {
+            stop(here, machine, id)?
+            NOBODY_READS
+        }
+    }
+}
+
+priv fn asked_by(args: RunArgs) -> Asked needs { std.sys.Fs } fails { Failure } {
+    if args.image is .Some(image) { return .Image(image.clone()) }
+    // Typed, so from where it was typed.
+    if args.dockerfile is .Some(path) { return .Dockerfile(at(current_folder()?, path)) }
+    .Nothing
+}
+
+priv fn describe(here: Here, args: RunArgs, move command: Vec<str>, project: Project, chosen: Selection) -> Spec
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let environment = match project.config.environment {
+        .Dockerfile(path) => {
+            let from = at(project.root, path)
+            let read: Result<str, str> = try { .Ok(std.sys.Fs.read_text(from)?) } catch {
+                std.sys.IoError { kind, .. } => .Err("$kind")
+                _ => .Err("it is not UTF-8")
+            }
+            doing("$from could not be read", read)?
+        }
+        .Image { image, setup } => {
+            if setup is .Some(setup) { check_setup(setup, chosen.source)? }
+            dockerfile_of(image, setup)
+        }
+    }
+    let entries: Vec<Entry> = []
+    for path in chosen.source { if entry_of(project.root, path, false)? is .Some(entry) { entries.push(entry.clone()) } }
+    for path in chosen.included { if entry_of(project.root, path, true)? is .Some(entry) { entries.push(entry.clone()) } }
+    let env: Vec<Variable> = []
+    for asked in args.env { if variable_of(here, asked) is .Some(variable) { env.push(variable.clone()) } }
+    Spec {
+        project: name_in(project.root),
+        root: project.root.clone(),
+        inside: project.inside.clone(),
+        environment,
+        arch: project.config.arch.clone(),
+        env,
+        command: move command,
+        out: [plain(path) for path in args.out],
+        verbose: args.verbose,
+        entries,
+    }
+}
+
+priv fn variable_of(here: Here, asked: str) -> Option<Variable> needs { std.sys.Stdio } {
+    let parts = try asked.split_once("=")
+    if parts is .Ok(parts) { return .Some(Variable { name: parts.before.clone(), value: parts.after.clone() }) }
+    if value_of(here.variables, asked) is .Some(value) { return .Some(Variable { name: asked.clone(), value: value.clone() }) }
+    say("--env $asked: it is not set here")
+    .None
+}
+
+/// A file as it is now, or nothing when it is gone, or is no file: a socket is nobody's source.
+priv fn entry_of(root: str, path: str, included: bool) -> Option<Entry> needs { std.sys.Fs } fails { Failure } {
+    let from = at(root, path)
+    let read = try {
+        let found = std.sys.Fs.lstat(from)?
+        let content: Option<Content> = match found.kind {
+            .Symlink => .Some(.Link(std.sys.Fs.read_link(from)?))
+            .File => .Some(.File(hash_of(from)?))
+            _ => .None
+        }
+        if content is .Some(content) {
+            Option<Entry>.Some(Entry {
+                path: path.clone(),
+                mode: found.mode.to_u32() & 0o777,
+                modified: seconds_of(found.modified),
+                included,
+                content: content.clone(),
+            })
+        } else { Option<Entry>.None }
+    }
+    if read is .Err(error) { if error.kind is .NotFound { return .None } }
+    doing("$from could not be read", read)?
+}
+
+/// Hand the job over, with the files the service asks for. Answers what it is called there.
+priv fn submit(mut link: Link, spec: Spec, move choosing: Option<std.os.Fd>) -> str needs { std.sys.Fs, std.sys.Net } fails { Failure } {
+    let first = try { link.send(Request.Submit(spec.clone()))?; link.receive<Submitting>()? }
+    // It is counted there now, also while its files are being sent.
+    let_choose(move choosing)
+    let answer = doing(TALKING, first)?
+    let entries = spec.entries.clone()
+    let rounds: u64 = 0
+    loop {
+        match answer {
+            .Accepted(id) => {
+                if !is_job_name(id) { fail Failure.Refused("the service calls the job $id, which no service does") }
+                return id.clone()
+            }
+            .Refused(why) => fail Failure.Refused(why.clone())
+            .Need(places) => {
+                rounds += 1
+                if rounds > ROUNDS || places.len() > entries.len() { fail Failure.Refused(TOO_MUCH) }
+                let gone: std.Set<u64> = std.Set.new()
+                for place in places {
+                    // Of a link it has all there is. What it points to may be no part of the project.
+                    if place >= entries.len() || !(entries[place].content is .File(_)) { fail Failure.Refused(TOO_MUCH) }
+                    if !send_file(mut link, at(spec.root, entries[place].path))? { let _ = gone.insert(place) }
+                }
+                doing(TALKING, try link.flush())?
+                // The service forgets them too, and counts on from there.
+                entries = [entries[i].clone() for i in 0..entries.len() if !gone.contains(i)]
+                answer = doing(TALKING, try link.receive<Submitting>())?
+            }
+        }
+    }
+}
+
+/// Send what is in a file now, or that it is gone. Answers whether it was there.
+priv fn send_file(mut link: Link, path: str) -> bool needs { std.sys.Fs, std.sys.Net } fails { Failure } {
+    let reading = "$path could not be read"
+    // It may have become a link since it was listed.
+    let opened = try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) { fail std.sys.io(.NotFound, path) }
+        std.sys.Fs.open(path, .Read)?
+    }
+    match move opened {
+        .Err(error) => {
+            if !(error.kind is .NotFound) { fail Failure.Io { what: reading, problem: "${error.kind}" } }
+            doing(TALKING, try link.send(Nothing {}))?
+            false
+        }
+        .Ok(file) => {
+            defer std.sys.Fs.close_quiet(move file)
+            let bytes = std.bytes.Bytes.new()
+            loop {
+                let read = doing(reading, try std.sys.Fs.read_some_max(file, mut bytes, CHUNK))?
+                doing(TALKING, try link.chunk(bytes.view_of()))?
+                bytes.clear()
+                if read == 0 { return true }
+            }
+        }
+    }
+}
+
+/// Setup can only read files that are sent, and says so before anything is.
+pub fn check_setup(setup: Setup, source: Vec<str>) fails { Failure } {
+    for named in setup.files {
+        let is_sent = source.any({ file => is_in(file, named) })
+        if !is_sent { fail Failure.SetupFileMissing(named.clone()) }
+    }
+}
+
+/// The same name in many places (`node_modules`) is said once, after what is there once: that is more likely what
+/// somebody misses. `left_out` is in order.
+pub fn left_out_line(left_out: Vec<str>) -> Option<str> {
+    if left_out.is_empty() { return .None }
+    let times: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for path in left_out {
+        let name = name_in(path)
+        let before = times.get(name) ?? 0
+        let _ = times.insert(name, before + 1)
+    }
+    let names = [path.clone() for path in left_out if (times.get(name_in(path)) ?? 0) == 1]
+    let repeated: Vec<str> = []
+    for (name, count) in times.entries() { if count > 1 { repeated.push("$name (${count}x)") } }
+    repeated.sort()
+    names.append_cloned(repeated)
+    let more = if names.len() > NAMED { " and ${names.len() - NAMED} more" } else { "" }
+    names.truncate(NAMED)
+    .Some("not included: ${std.text.join(names, ", ")}$more")
+}

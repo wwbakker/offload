@@ -1,0 +1,18 @@
+namespace offload
+
+/// Where the project is, in an image that does not say.
+pub const DEFAULT_WORKDIR: str = "/work"
+
+/// An image and a setup command, written as the Dockerfile they are short for. Only the files setup names
+/// are copied before it runs, so only they make it run again.
+pub fn dockerfile_of(image: str, setup: Option<Setup>) -> str {
+    let text = "FROM $image\nWORKDIR $DEFAULT_WORKDIR\n"
+    if setup is .Some(setup) {
+        for file in setup.files { text.push("COPY ${as_list([file.clone(), file.clone()])}\n") }
+        // As a list, so that a command of several lines is one step.
+        text.push("RUN ${as_list(["/bin/sh", "-ec", setup.run.clone()])}\n")
+    }
+    text
+}
+
+priv fn as_list(words: Vec<str>) -> str { std.json.encode(words) }

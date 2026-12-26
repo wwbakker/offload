@@ -1,0 +1,48 @@
+namespace offload
+
+/// Why a job could not be run. That the job's own command failed is not one of these.
+@derive(Eq)
+pub enum Failure {
+    ConfigUnreadable { path: str, problem: str }
+    Config { problem: Problem }
+    /// An operation of the system failed, while this was being done.
+    Io { what: str, problem: str }
+    Git { dir: str, said: str }
+    NoRuntime { said: str }
+    Build { said: str }
+    Runtime { doing: str, said: str }
+    OutOutside { path: str }
+    SetupFileMissing { path: str }
+    Stopped
+    NoService { said: str }
+    OtherService
+    Refused { why: str }
+}
+
+impl Show for Failure {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .ConfigUnreadable { path, problem } => "$path: $problem"
+            .Config(problem) => "$problem"
+            .Io { what, problem } => "$what: $problem"
+            .Git { dir, said } => "git could not list the files of $dir: $said"
+            .NoRuntime(said) => "neither podman nor docker can be used:\n$said"
+            .Build(said) => "the environment could not be built:\n$said"
+            .Runtime { doing, said } => "$doing: $said"
+            .OutOutside(path) => "--out $path: name a path inside the project"
+            .SetupFileMissing(path) => "setup needs $path, which is not among the files that are sent"
+            .Stopped => "stopped"
+            .NoService(said) => "the service could not be started:\n$said"
+            .OtherService => "a service of another version of offload runs: wait for its jobs or stop them, or install this one with offload serve --install"
+            .Refused(why) => why.clone()
+        })
+    }
+}
+
+/// What came of an operation, or a failure that says what was being done.
+pub fn doing<T: ?Discard, E: Show>(what: str, move result: Result<T, E>) -> T fails { Failure } {
+    match move result {
+        .Ok(value) => move value
+        .Err(error) => fail Failure.Io { what: what.clone(), problem: "$error" }
+    }
+}

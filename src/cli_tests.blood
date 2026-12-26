@@ -1,0 +1,27 @@
+namespace offload
+
+priv fn typed(words: Vec<str>) -> Vec<str> fails { cli.Usage } {
+    match cli.parse<Typed>(words)? {
+        .Run(args) => command_of(args)?
+        _ => []
+    }
+}
+
+test "what comes after the dashes is the command, whatever it looks like" {
+    assert typed(["run", "--out", "a", "-v", "--", "ls", "-v", "--out", "--", "x"])? == ["ls", "-v", "--out", "--", "x"]
+}
+
+test "a command that is not after the dashes, or not there, is refused" {
+    let wrong: Vec<Vec<str>> = [["run", "ls"], ["run", "--"], ["run"]]
+    for words in wrong {
+        let refused = try typed(words)
+        assert refused is .Err(_)
+    }
+}
+
+test "options that exclude each other are refused" {
+    let refused = try cli.parse<Typed>(["run", "--image", "a", "--dockerfile", "b", "--", "ls"])
+    assert refused is .Err(_)
+    let both = try cli.parse<Typed>(["serve", "--install", "--uninstall"])
+    assert both is .Err(_)
+}

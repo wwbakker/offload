@@ -1,0 +1,10 @@
+namespace offload
+
+test "setup runs after its own files only" {
+    let setup = Setup { run: "npm ci\necho \"done\"", files: ["a b.json", "x/y"] }
+    assert dockerfile_of("node:24", .Some(setup)) == "FROM node:24\nWORKDIR /work\nCOPY [\"a b.json\",\"a b.json\"]\nCOPY [\"x/y\",\"x/y\"]\nRUN [\"/bin/sh\",\"-ec\",\"npm ci\\necho \\\"done\\\"\"]\n"
+}
+
+test "an image alone still has a place for the project" {
+    assert dockerfile_of("alpine", .None) == "FROM alpine\nWORKDIR /work\n"
+}

@@ -1,0 +1,38 @@
+namespace offload
+
+priv fn an_offer(jobs: u64, slots: u64) -> Offer {
+    Offer { arch: "amd64", slots, jobs, load: 0.1, is_overloaded: false, has_environment: false, problem: .None }
+}
+
+priv fn with_environment(jobs: u64, slots: u64) -> Offer {
+    Offer { has_environment: true, ..an_offer(jobs, slots) }
+}
+
+test "the least busy is taken, and this machine when they are alike" {
+    assert choose([an_offer(0, 4), an_offer(0, 4)], .None) == .Some(0)
+    assert choose([an_offer(1, 4), an_offer(0, 4)], .None) == .Some(1)
+    assert choose([an_offer(1, 2), an_offer(1, 8)], .None) == .Some(1)
+    assert choose([], .None) == .None
+}
+
+test "an environment that is there counts for more, but not on a machine that cannot keep up" {
+    assert choose([an_offer(0, 4), with_environment(3, 4)], .None) == .Some(1)
+    assert choose([an_offer(0, 4), with_environment(4, 4)], .None) == .Some(0)
+    assert choose([an_offer(0, 4), Offer { is_overloaded: true, ..with_environment(0, 4) }], .None) == .Some(0)
+}
+
+test "when all are full the shortest queue is joined" {
+    assert choose([an_offer(3, 1), an_offer(5, 4), an_offer(2, 1)], .None) == .Some(1)
+}
+
+test "a machine that cannot run it is not taken" {
+    let arm = Offer { arch: "arm64", ..an_offer(0, 4) }
+    let broken = Offer { problem: .Some("no podman"), ..an_offer(0, 4) }
+    assert choose([broken.clone(), arm.clone(), an_offer(9, 1)], .Some("amd64")) == .Some(2)
+    assert choose([broken.clone(), arm.clone()], .None) == .Some(1)
+    assert choose([broken.clone(), an_offer(0, 0)], .None) == .None
+}
+
+test "what another machine says of itself cannot end this program" {
+    assert choose([an_offer(18_446_744_073_709_551_615, 1), an_offer(0, 1)], .None) == .Some(1)
+}

@@ -1,0 +1,399 @@
+namespace offload
+
+// What runs containers: `podman` or `docker`, through their command line, which is the same for both.
+
+/// How long a job that is stopped has to end by itself.
+const STOP_SECONDS: str = "10"
+/// On all that is made here, to find it again.
+const LABEL: str = "offload=1"
+/// How often something that is to end is told so.
+const TELL_AGAIN_NS: u64 = 100_000_000
+/// How long a build may be between two steps, before it is ended in the middle of what it does.
+const BUILD_WAIT_NS: u64 = 10_000_000_000
+/// How much of an archive is written at once.
+const BATCH: u64 = 1_048_576
+
+pub struct Runtime {
+    program: str
+    /// The environment it is started with.
+    variables: Vec<str>
+}
+
+/// An image that was built, and what it says of itself.
+pub struct Image {
+    id: str
+    workdir: str
+    /// Who runs in it, and so owns the project's files there.
+    owner: Owner
+}
+
+@derive(Copy, Eq)
+pub struct Owner { uid: u64 = 0, gid: u64 = 0 }
+
+pub struct Building {
+    dockerfile: str
+    context: str
+    /// Where the image's id is written for a moment.
+    id_file: str
+    arch: Option<str>
+}
+
+pub struct Creating {
+    image: str
+    name: str
+    arch: Option<str>
+    workdir: str
+    env: Vec<Variable>
+    command: Vec<str>
+}
+
+pub fn Runtime.find(here: Here) -> Runtime needs { std.sys.Process } fails { Failure } {
+    let problems: Vec<str> = []
+    for program in here.runtimes {
+        // Asks the server too, which may not run or not let this user in.
+        match try run_to_end(command(program, ["version", "--format", "{{.Server.Version}}"])) {
+            .Ok(ran) => {
+                if ran.is_fine() { return Runtime { program: program.clone(), variables: here.variables.clone() } }
+                problems.push("  $program: ${ran.errors}")
+            }
+            .Err(error) => problems.push("  $program: ${error.kind}")
+        }
+    }
+    fail Failure.NoRuntime(std.text.join(problems, "\n"))
+}
+
+/// Run it to its end, and answer what it printed.
+priv fn Runtime.ask(runtime: Runtime, what: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    runtime.ask_with(what, command(runtime.program, args))?
+}
+
+priv fn Runtime.ask_with(runtime: Runtime, what: str, asked: std.sys.Command) -> str needs { std.sys.Process } fails { Failure } {
+    let ran = doing("${runtime.program} could not be started", try run_to_end(asked))?
+    if !ran.is_fine() { fail Failure.Runtime { doing: what.clone(), said: ran.errors.clone() } }
+    ran.text()
+}
+
+/// It is also called `docker` on some machines.
+priv fn Runtime.is_podman(runtime: Runtime) -> bool needs { std.sys.Process } {
+    let said = try runtime.ask("reading the version", ["--version"])
+    if said is .Ok(said) { said.contains("podman") } else { false }
+}
+
+/// End the steps of the build with this mark, where they run. Answers whether there were any.
+priv fn Runtime.end_steps(runtime: Runtime, mark: str) -> bool needs { std.sys.Process } {
+    let script = script_to_end(mark)
+    // On macOS containers run in a virtual machine, and `podman` here only talks to it.
+    let remote = try runtime.ask("ending a build", ["info", "--format", "{{.Host.ServiceIsRemote}}"])
+    let is_elsewhere = if remote is .Ok(answer) { answer == "true" } else { false }
+    let ended = try run_to_end(if is_elsewhere {
+        command(runtime.program, ["machine", "ssh", script])
+    } else {
+        command("sh", ["-c", script])
+    })
+    if ended is .Ok(ran) { ran.text() != "" } else { false }
+}
+
+/// Ends what has `mark` among its hosts, and says what. Podman's `unshare` is needed to look at the processes of
+/// other users in a container, and to end them, unless it is root that runs them.
+priv fn script_to_end(mark: str) -> str {
+    "own=; [ \"$$(id -u)\" = 0 ] || own='podman unshare'; for p in $$($$own grep -ls $mark /proc/[0-9]*/root/etc/hosts | cut -d/ -f3); do $$own kill -KILL $$p && echo $$p; done"
+}
+
+priv fn put_platform(mut args: Vec<str>, arch: Option<str>) { if arch is .Some(arch) { args.push("--platform=linux/$arch") } }
+
+/// Build an environment. `show` is given what the build says; a failure says it too. `stops` answers how often the
+/// job was asked to end.
+pub fn Runtime.build(runtime: Runtime, building: Building, show: ([u8]) -> (), stops: () -> u64) -> Image
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure }
+{
+    let args: Vec<str> = ["build", "--label", LABEL]
+    // By this name only this build's steps are found. Only Podman needs it.
+    let mark: Option<str> = .None
+    if runtime.is_podman() {
+        let name = "offload-build-${doing("no name for the build", try random_name())?}"
+        // It is no part of the image, nor of what Podman compares to use a step again.
+        args.push("--add-host=$name:127.0.0.1")
+        mark = .Some(name)
+    }
+    put_platform(mut args, building.arch)
+    let files: Vec<str> = ["--file", building.dockerfile.clone(), "--iidfile", building.id_file.clone(), building.context.clone()]
+    args.append_cloned(files)
+    let said = std.bytes.Bytes.new()
+    let child = doing("${runtime.program} could not be started", try spawn(command(runtime.program, args), .Null))?
+    let followed = try follow_build(mut child, runtime, mark, { bytes => said.push_bytes(bytes); show(bytes) }, stops)
+    if followed is .Err(_) { std.sys.IoChild.abort(move child) } else {
+        let ended = try std.sys.IoChild.close_exit(move child)
+        if stops() > 0 { fail Failure.Stopped }
+        if !(ended is .Ok(.Code(0))) { fail Failure.Build(std.text.from_utf8_lossy(said.view_of()).trim()) }
+        let .Some(id) = text_of(building.id_file) else { fail Failure.Io { what: "the image has no id", problem: building.id_file.clone() } }
+        let _ = try std.sys.Fs.remove(building.id_file)
+        return runtime.describe(id.trim())?
+    }
+    let _ = doing("the build could not be followed", followed)?
+    fail Failure.Stopped
+}
+
+priv fn follow_build(mut child: std.sys.IoChild, runtime: Runtime, mark: Option<str>, hear: ([u8]) -> (), stops: () -> u64)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    let streams = Streams {}
+    let since: Option<u64> = .None
+    let told: u64 = 0
+    while !streams.have_ended() {
+        listen(mut child, mut streams, { _, bytes => hear(bytes) })?
+        let asked = stops()
+        if asked == 0 { continue }
+        let now = std.sys.Clock.now()
+        if since is .None { since = .Some(now) } else if now.saturating_sub(told) < TELL_AGAIN_NS { continue }
+        let is_enough = asked > 1 || now.saturating_sub(since ?? now) > BUILD_WAIT_NS
+        end_build(runtime, child.pid(), mark, is_enough)
+        told = std.sys.Clock.now()
+    }
+}
+
+/// End the build. Podman that is told to end leaves the step it is at running, and a container behind. When the step
+/// ends instead, the build fails and cleans up. So a build of Podman's that is at no step is only told to end
+/// `at_once`.
+priv fn end_build(runtime: Runtime, process: u32, mark: Option<str>, at_once: bool) needs { std.sys.Process } {
+    let step_ended = if mark is .Some(mark) { runtime.end_steps(mark) } else { false }
+    if step_ended || !(at_once || mark is .None) { return }
+    // It may have ended by itself just now.
+    let _ = try std.sys.Process.kill(process.to_u64(), 15)
+}
+
+/// How large an image is, or nothing when there is no such image any more.
+pub fn Runtime.size_of(runtime: Runtime, image: str) -> Option<u64> needs { std.sys.Process } {
+    let said = try runtime.ask("reading the image", ["image", "inspect", "--format", "{{.Size}}", image.clone()])
+    if said is .Ok(said) { (try std.text.parse_u64(said)).ok() } else { .None }
+}
+
+/// Remove an image. One that a container still uses stays.
+pub fn Runtime.remove_image(runtime: Runtime, image: str) needs { std.sys.Process } fails { Failure } {
+    let _ = runtime.ask("removing an image", ["rmi", image.clone()])?
+}
+
+priv fn Runtime.describe(runtime: Runtime, id: str) -> Image needs { std.sys.Process } fails { Failure } {
+    let what = "reading the image"
+    let text = runtime.ask(what, ["image", "inspect", "--format", "{{json .Config}}", id.clone()])?
+    let config = std.json.Cursor.new(std.bytes.of_str(text))
+    let (workdir, user) = try { (config.str_or("WorkingDir", "")?, config.str_or("User", "")?) } catch {
+        bad => fail Failure.Runtime { doing: what.clone(), said: bad.format() }
+    }
+    Image {
+        workdir: if workdir == "" || workdir == "/" { DEFAULT_WORKDIR } else { workdir.clone() },
+        owner: if user == "" { Owner {} } else { runtime.owner_in(id)? },
+        id: id.clone(),
+    }
+}
+
+/// Only the image knows the number of a user it names.
+priv fn Runtime.owner_in(runtime: Runtime, id: str) -> Owner needs { std.sys.Process } fails { Failure } {
+    let what = "asking the image for its user"
+    let answer = runtime.ask(what, ["run", "--rm", "--label", LABEL, "--entrypoint", "/bin/sh", id.clone(), "-c", "id -u; id -g"])?
+    let numbers: Vec<u64> = []
+    for line in answer.lines() {
+        numbers.push(std.text.parse_u64(line.trim()) catch { _ => fail Failure.Runtime { doing: what.clone(), said: "it answered $answer" } })
+    }
+    if numbers.len() != 2 { fail Failure.Runtime { doing: what.clone(), said: "it answered $answer" } }
+    Owner { uid: numbers[0], gid: numbers[1] }
+}
+
+/// Variables that the runtime itself would act on.
+pub fn is_of_the_runtime(name: str) -> bool {
+    let own: Vec<str> = ["PATH", "HOME", "TMPDIR", "USER"]
+    if own.contains(name) || std.text.ascii_upper_str(name).ends_with("_PROXY") { return true }
+    for prefix in ["XDG_", "CONTAINER", "DOCKER", "PODMAN", "BUILD", "REGISTRY", "STORAGE_", "LD_", "DYLD_"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Make a container for one job.
+pub fn Runtime.create(runtime: Runtime, creating: Creating) needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["create", "--init", "--label", LABEL, "--name", creating.name.clone()]
+    put_platform(mut args, creating.arch)
+    args.push("--workdir")
+    args.push(creating.workdir.clone())
+    let variables = runtime.variables.clone()
+    for one in creating.env {
+        args.push("--env")
+        // By name only, where that can be: what is in a command line can be read by others here.
+        if is_of_the_runtime(one.name) || !can_be_a_variable(one) {
+            args.push("${one.name}=${one.value}")
+        } else {
+            args.push(one.name.clone())
+            variables = with_variable(variables, one.name, one.value)
+        }
+    }
+    // The job is what was typed, whatever the image would start by itself.
+    for arg in ["--entrypoint", "", creating.image.clone()] { args.push(arg.clone()) }
+    args.append_cloned(creating.command)
+    let asked = command(runtime.program, args)
+    asked.env = .Some(variables)
+    let _ = runtime.ask_with("making the container", asked)?
+}
+
+/// Whether another program can be started with it. What cannot is for the runtime to refuse.
+priv fn can_be_a_variable(one: Variable) -> bool {
+    one.name != "" && !one.name.contains("=") && !one.name.contains("\0") && !one.value.contains("\0")
+}
+
+/// Put files in a container, over what the image has there. `path_of` answers where the content of one is.
+pub fn Runtime.put(runtime: Runtime, name: str, entries: Vec<Entry>, image: Image, path_of: (Entry) -> str)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let sending = "the files could not be sent"
+    let child = doing(sending, try spawn(command(runtime.program, ["cp", "-", "$name:/"]), .Pipe))?
+    let written: Option<str> = try { pack(entries, image, path_of, mut child)?; .None } catch {
+        std.sys.IoError { kind, path, .. } => .Some("$kind $path")
+        bad => .Some("$bad")
+    }
+    child.close_stdin()
+    let ended = doing(sending, try finish(move child))?
+    // Why it stopped reading says more than that it did.
+    if !ended.is_fine() { fail Failure.Runtime { doing: "sending the files", said: ended.errors.clone() } }
+    if written is .Some(problem) { fail Failure.Io { what: sending, problem } }
+}
+
+/// Run the job's command to its end. `hear` is given its output. Answers its exit code.
+pub fn Runtime.start(runtime: Runtime, name: str, hear: (Kind, [u8]) -> (), stops: () -> u64) -> u8
+    needs { std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let starting = "the job could not be started"
+    let child = doing(starting, try spawn(command(runtime.program, ["start", "--attach", name.clone()]), .Null))?
+    let streams = Streams {}
+    let teller: Option<std.sys.IoChild> = .None
+    let told: u64 = 0
+    let killed: u64 = 1
+    let problem: Option<std.sys.IoError> = .None
+    while !streams.have_ended() {
+        listen(mut child, mut streams, hear) catch { error => { problem = .Some(error); break } }
+        let asked = stops()
+        if asked == 0 { continue }
+        if asked > killed {
+            // Asked again: it is not waited for any more.
+            killed = asked
+            let _ = try runtime.ask("ending the job", ["kill", name.clone()])
+        }
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(told) < TELL_AGAIN_NS { continue }
+        told = now
+        teller = keep_telling(move teller, command(runtime.program, ["stop", "--time", STOP_SECONDS, name.clone()]))
+    }
+    if move teller is .Some(last) { let _ = try std.sys.IoChild.close_exit(move last) }
+    if problem is .Some(error) {
+        std.sys.IoChild.abort(move child)
+        fail Failure.Io { what: starting, problem: "${error.kind}" }
+    }
+    match doing(starting, try std.sys.IoChild.close_exit(move child))? {
+        .Code(code) => code
+        _ => 255
+    }
+}
+
+/// Have it told to end, and told again once that was done: one that is only starting is not stopped by being told so.
+/// What goes wrong is that it is not there, or not yet.
+priv fn keep_telling(move teller: Option<std.sys.IoChild>, telling: std.sys.Command) -> Option<std.sys.IoChild>
+    needs { std.sys.Process }
+{
+    match move teller {
+        .Some(busy) => {
+            let ended = try busy.try_wait()
+            if ended is .Ok(.None) { return .Some(move busy) }
+            let _ = try std.sys.IoChild.close_exit(move busy)
+        }
+        .None => {}
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    (try std.sys.spawn_io(telling, options)).ok()
+}
+
+/// Copy a file or folder out of a container, as an archive that `hear` is given in parts. Answers whether it was
+/// there: nothing is given when it was not.
+pub fn Runtime.take(runtime: Runtime, name: str, path: str, hear: ([u8]) -> Result<(), Unheard>) -> bool
+    needs { std.sys.Process } fails { Failure }
+{
+    let taking = "$path could not be copied out"
+    let child = doing(taking, try spawn(command(runtime.program, ["cp", "$name:$path", "-"]), .Null))?
+    let given = false
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        match try child.read_stdout_some(mut bytes) {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(error) => {
+                std.sys.IoChild.abort(move child)
+                fail Failure.Io { what: taking, problem: "${error.kind}" }
+            }
+        }
+        given = true
+        let heard = hear(bytes.view_of())
+        if heard is .Err(_) {
+            std.sys.IoChild.abort(move child)
+            doing(taking, heard)?
+            return false
+        }
+        bytes.clear()
+    }
+    let ended = doing(taking, try finish(move child))?
+    if !ended.is_fine() && given { fail Failure.Runtime { doing: "copying a result out", said: ended.errors.clone() } }
+    ended.is_fine() && given
+}
+
+/// Remove the container of a job, if there is one.
+pub fn Runtime.remove_container(runtime: Runtime, name: str) needs { std.sys.Process, std.sys.Stdio } {
+    let removed = try runtime.ask("removing", ["rm", "--force", name.clone()])
+    if removed is .Err(failure) { say("the container $name is left: $failure") }
+}
+
+/// Give a program the files as an archive with the image's own place for the project in every name.
+pub fn pack(entries: Vec<Entry>, image: Image, path_of: (Entry) -> str, mut child: std.sys.IoChild)
+    needs { std.sys.Fs } fails { std.sys.IoError, tar.Error }
+{
+    let base = plain(at("/", image.workdir)[1..].clone())
+    let writer = tar.Writer.for_format(.Gnu, .raw())
+    let out: Vec<u8> = []
+    let folders: Vec<str> = [""]
+    for folder in sorted([folder_of(entry.path) for entry in entries]) {
+        folders.append_cloned(folders_of(folder))
+        folders.push(folder.clone())
+    }
+    for folder in sorted(move folders) {
+        // The slash at the end is what makes it a folder to every reader.
+        writer.write_entry(header_for(.Directory, "${at(base, folder)}/", 0o755, 0, image.owner), b"", mut out)?
+    }
+    let bytes = std.bytes.Bytes.new()
+    for entry in entries {
+        let name = at(base, entry.path)
+        match entry.content {
+            .Link(target) => {
+                let header = header_for(.Symlink, name, 0o777, entry.modified, image.owner)
+                header.link = target.clone()
+                writer.write_entry(header, b"", mut out)?
+            }
+            .File(_) => {
+                let file = std.sys.Fs.open(path_of(entry), .Read)?
+                defer std.sys.Fs.close_quiet(move file)
+                let header = header_for(.Regular, name, entry.mode & 0o777, entry.modified, image.owner)
+                header.size = std.sys.Fs.size(file)?
+                writer.begin_entry(header, mut out)?
+                while std.sys.Fs.read_some_max(file, mut bytes, CHUNK)? > 0 {
+                    writer.write_data(bytes.view_of(), mut out)?
+                    bytes.clear()
+                    if out.len() >= BATCH { child.write_all(out)?; out.clear() }
+                }
+                writer.end_entry(mut out)?
+            }
+        }
+        if out.len() >= BATCH { child.write_all(out)?; out.clear() }
+    }
+    writer.finish(mut out)?
+    child.write_all(out)?
+}
+
+priv fn header_for(kind: tar.Kind, path: str, mode: u32, modified: u64, owner: Owner) -> tar.Header {
+    tar.Header { path: path.clone(), kind, mode, mtime: std.num.min(modified, MOST_SECONDS).to_i64(), uid: owner.uid, gid: owner.gid }
+}
+
+/// A time later than this is not one, and an archive can have it nowhere.
+const MOST_SECONDS: u64 = 8_589_934_591

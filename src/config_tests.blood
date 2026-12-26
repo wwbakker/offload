@@ -1,0 +1,46 @@
+namespace offload
+
+priv const NODE: str = "image = 'node:24'\n[setup]\nrun = 'npm ci'\nfiles = ['./package.json']"
+
+priv fn resolved(text: str, asked: Asked, has_default: bool) -> Environment fails { Problem, Unreadable } {
+    resolve(parse_config(text)?, asked, has_default)?.environment
+}
+
+priv fn refused(text: str, asked: Asked, has_default: bool) -> Option<Problem> {
+    try { let _ = resolved(text, asked, has_default)?; .None } catch {
+        Unreadable { .. } => .None
+        problem => .Some(problem)
+    }
+}
+
+test "an image has its setup with plain paths" {
+    let setup = Setup { run: "npm ci", files: ["package.json"] }
+    assert resolved(NODE, .Nothing, true)? == .Image { image: "node:24", setup: .Some(setup) }
+}
+
+test "a dockerfile of the default name needs no config" {
+    assert resolved("", .Nothing, true)? == .Dockerfile(DEFAULT_DOCKERFILE)
+    assert refused("", .Nothing, false) == .Some(.NoEnvironment)
+}
+
+test "the command line goes before the file" {
+    assert resolved(NODE, .Image("node:26"), false)? is .Image { image: "node:26", setup: .Some(_) }
+    assert resolved("dockerfile = 'a'", .Image("node:26"), false)? == .Image { image: "node:26", setup: .None }
+    assert resolved(NODE, .Dockerfile("b"), false)? == .Dockerfile("b")
+}
+
+test "what contradicts itself is refused" {
+    assert refused("image='a'\ndockerfile='b'", .Nothing, false) == .Some(.BothEnvironments)
+    assert refused("[setup]\nrun='a'", .Nothing, true) == .Some(.SetupWithoutImage)
+    assert refused("image='a'\n[files]\ninclude=['../b']", .Nothing, false) == .Some(.Outside("../b"))
+}
+
+priv fn said(text: str) -> str { try { let _ = parse_config(text)?; "" } catch { e => "$e" } }
+
+test "a config with a mistake in it is refused, and says where" {
+    assert said("imagee = 'a'").starts_with("unknown field `imagee`")
+    assert said("image = 'a'\n[setup]\nrun = 'a'\nfile = []").starts_with("unknown field `setup.file`")
+    assert said("image = 3") == "image must be a text"
+    assert said("image = 'a'\n[setup]") == "[setup] needs a run"
+    assert said("image = 'a'\nx y").starts_with("line 2, ")
+}

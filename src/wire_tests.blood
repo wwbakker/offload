@@ -1,0 +1,54 @@
+namespace offload
+
+// Every message as the Rust version of offload wrote it: older programs are still about.
+/// Whether what was said is written again as it was.
+priv fn assert_same<T: std.Json>(said: str) needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert std.json.encode(std.json.decode<T>(said)?) == said
+}
+
+test "messages are read and written as before" {
+    let golden = provide { std.sys.Host } { std.sys.Fs.read_text("tests/said.tsv")? }
+    let seen: u64 = 0
+    for line in golden.lines() {
+        let part = line.split_once("\t")?
+        let said = part.after
+        match part.before {
+            "hello" => assert_same<Hello>(said)?
+            "welcome" => assert_same<Welcome>(said)?
+            "request" => assert_same<Request>(said)?
+            "submitting" => assert_same<Submitting>(said)?
+            "known" | "gone" => assert_same<Nothing>(said)?
+            "reply-unit" => assert_same<Reply<Nothing>>(said)?
+            "reply-summary" => assert_same<Reply<Summary>>(said)?
+            "reply-list" => assert_same<Reply<Vec<Listed>>>(said)?
+            "reply-offer" => assert_same<Reply<Offer>>(said)?
+            "event" => assert_same<Event>(said)?
+            "summary" => assert_same<Summary>(said)?
+            "hash" | "environment" => continue
+            other => assert other == ""
+        }
+        seen += 1
+    }
+    assert seen == 40
+}
+
+test "a frame that is written is read" {
+    let bytes = std.bytes.Bytes.new()
+    put_frame(mut bytes, .Stdout, b"hello")?
+    put_frame(mut bytes, .Chunk, b"")?
+    let (kind, length) = read_head(bytes.view_of())?
+    assert kind == .Stdout && length == 5
+    assert bytes.view_range(HEAD, HEAD + 5) == b"hello"
+    let (kind, length) = read_head(bytes.view_range(HEAD + 5, bytes.len()))?
+    assert kind == .Chunk && length == 0
+}
+
+test "what is cut off, too long, or no frame at all is refused" {
+    let heads: Vec<Vec<u8>> = [[], [0, 1, 0, 0], [9, 0, 0, 0, 0], [0, 1, 0, 0, 16], [71, 69, 84, 32, 47]]
+    for head in heads {
+        let read = try read_head(head)
+        assert read is .Err(_)
+    }
+    let longest = read_head([0, 0, 0, 0, 16])?
+    assert longest.1 == LONGEST_FRAME
+}

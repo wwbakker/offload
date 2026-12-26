@@ -1,0 +1,16 @@
+namespace offload
+
+priv fn three() -> Vec<Kept> {
+    [
+        Kept { name: "old", size: 5, used: 1 },
+        Kept { name: "new", size: 5, used: 3 },
+        Kept { name: "middle", size: 5, used: 2 },
+    ]
+}
+
+test "the longest unused go first" {
+    assert too_much(three(), 15, 9).is_empty()
+    assert too_much(three(), 10, 9) == ["old"]
+    assert too_much(three(), 4, 9) == ["new", "middle", "old"]
+    assert too_much(three(), 4, 2) == ["old"]
+}

@@ -1,0 +1,175 @@
+namespace offload
+
+// Which files a job gets. Listing them asks git and the disk; choosing among them does not.
+
+/// Where results go, in the project. Never sent.
+pub const RESULTS_DIR: str = ".offload"
+
+/// The files of a project as git sees them, relative to it.
+pub struct Listing {
+    tracked: Vec<str> = []
+    /// Neither tracked nor ignored.
+    new: Vec<str> = []
+    /// Ignored; a folder that is ignored whole is one entry.
+    ignored: Vec<str> = []
+}
+
+/// In order, all of them.
+@derive(Eq, Show)
+pub struct Selection {
+    /// What the job gets, and the build of its environment may read.
+    source: Vec<str> = []
+    /// What only the job gets, as the project asked for it by name: it can be a secret.
+    included: Vec<str> = []
+    /// What a person would miss.
+    left_out: Vec<str> = []
+}
+
+priv fn is_excluded(path: str, rules: Files) -> bool {
+    is_in(path, RESULTS_DIR) || rules.exclude.any { folder => is_in(path, folder) }
+}
+
+/// Choose from a listing. `included` is what the project's `include` names, as files.
+pub fn select(listing: Listing, included: Vec<str>, rules: Files) -> Selection {
+    let known_folders: std.Set<str> = std.Set.new()
+    for file in listing.tracked { for folder in folders_of(file) { let _ = known_folders.insert(folder.clone()) } }
+    let by_name: std.Set<str> = std.Set.new()
+    for file in included { let _ = by_name.insert(file.clone()) }
+
+    let source: Vec<str> = []
+    let left_out: Vec<str> = []
+    for file in listing.tracked { if !by_name.contains(file) { source.push(file.clone()) } }
+    for file in listing.new {
+        if hidden_part(file, known_folders) is .Some(hidden) { left_out.push(hidden.clone()) }
+        else if !by_name.contains(file) { source.push(file.clone()) }
+    }
+    for path in listing.ignored { left_out.push(path.clone()) }
+    left_out.retain { path => !rules.include.any { include => is_in(path, include) } }
+
+    let selection = Selection { source: sorted(move source), included: sorted(included.clone()), left_out: sorted(move left_out) }
+    selection.source.retain { path => !is_excluded(path, rules) }
+    selection.included.retain { path => !is_excluded(path, rules) }
+    selection.left_out.retain { path => !is_excluded(path, rules) }
+    selection
+}
+
+/// The part of a new file's path that is hidden, up to where it is: a name that starts with a dot. A hidden folder
+/// git already tracks something in is not a secret.
+priv fn hidden_part(file: str, known_folders: std.Set<str>) -> Option<str> {
+    let parts = folders_of(file)
+    parts.reverse()
+    parts.push(file.clone())
+    for part in parts { if is_hidden(part) && !known_folders.contains(part) { return .Some(part.clone()) } }
+    .None
+}
+
+priv fn is_hidden(path: str) -> bool { name_in(path).starts_with(".") }
+
+/// List and choose the files of the project at `root`.
+pub fn collect(root: str, rules: Files) -> Selection needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let included: Vec<str> = []
+    for path in rules.include {
+        if std.sys.Fs.exists(at(root, path)) ?? false {
+            let _ = walk(root, path, true, mut included)?
+        } else {
+            say("include names $path, which is not there")
+        }
+    }
+    let listing = if is_in_git(root) { git_listing(root)? } else { plain_listing(root)? }
+    let selection = select(listing, included, rules)
+    // Tracked, and deleted since.
+    selection.source.retain { file => std.sys.Fs.exists(at(root, file)) ?? false }
+    selection
+}
+
+priv fn git(dir: str, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Failure } {
+    let asked = command("git", args)
+    asked.cwd = dir.clone()
+    doing("git could not be started", try run_to_end(asked))?
+}
+
+priv fn is_in_git(dir: str) -> bool needs { std.sys.Process } {
+    let answer = try git(dir, ["rev-parse", "--is-inside-work-tree"])
+    if answer is .Ok(ran) { ran.is_fine() && ran.text().starts_with("true") } else { false }
+}
+
+priv fn git_paths(dir: str, options: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["ls-files", "-z"]
+    args.append_cloned(options)
+    let answer = git(dir, args)?
+    if !answer.is_fine() { fail Failure.Git { dir: dir.clone(), said: answer.errors.clone() } }
+    let all = answer.output.view_of()
+    let paths: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..all.len() {
+        if all[i] != 0 { continue }
+        // A folder is said with a slash at its end, which a path does not have.
+        if i > from { paths.push(plain(text_path(dir, all[from..i])?)) }
+        from = i + 1
+    }
+    paths
+}
+
+priv fn text_path(dir: str, name: [u8]) -> str fails { Failure } {
+    std.bytes.to_str(name) catch { _ => fail unspeakable(dir, name) }
+}
+
+priv fn unspeakable(dir: str, name: [u8]) -> Failure {
+    .Io { what: at(dir, std.text.from_utf8_lossy(name)), problem: "its name is not UTF-8, and cannot be said to another machine" }
+}
+
+/// A repository inside this one (a submodule, a clone) is one entry to git: its files are listed there.
+priv fn git_listing(dir: str) -> Listing needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let listing = Listing { ignored: git_paths(dir, ["--others", "--ignored", "--exclude-standard", "--directory"])? }
+    let folders: Vec<str> = []
+    for path in git_paths(dir, ["--cached"])? { (if is_own_folder(at(dir, path)) { folders.push(path.clone()) } else { listing.tracked.push(path.clone()) }) }
+    for path in git_paths(dir, ["--others", "--exclude-standard"])? { (if is_own_folder(at(dir, path)) { folders.push(path.clone()) } else { listing.new.push(path.clone()) }) }
+    for folder in folders {
+        let inner_dir = at(dir, folder)
+        // A submodule that was not fetched is an empty folder of this same repository.
+        if !is_there(at(inner_dir, ".git")) { continue }
+        let inner = git_listing(inner_dir)?
+        for file in inner.tracked { listing.tracked.push(at(folder, file)) }
+        for file in inner.new { listing.new.push(at(folder, file)) }
+        for path in inner.ignored { listing.ignored.push(at(folder, path)) }
+    }
+    listing
+}
+
+/// A folder itself, and not a link to one.
+priv fn is_own_folder(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.lstat(path)
+    if found is .Ok(found) { found.kind is .Dir } else { false }
+}
+
+/// Without git every file is new, and nothing is ignored.
+priv fn plain_listing(root: str) -> Listing needs { std.sys.Fs } fails { Failure } {
+    let listing = Listing {}
+    let hidden = walk(root, "", false, mut listing.new)?
+    listing.new.append_cloned(hidden)
+    listing
+}
+
+/// Find every file at or under `path`, and answer the hidden ones that were not entered. Links are files here.
+priv fn walk(root: str, path: str, enters_hidden: bool, mut found: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let hidden: Vec<str> = []
+    // The folders to look in. Not by calling itself: how deep a project is, is not ours to say.
+    let ahead: Vec<str> = [path.clone()]
+    while ahead.try_pop() is .Some(path) {
+        let here = at(root, path)
+        let reading = "$here could not be read"
+        if !(doing(reading, try std.sys.Fs.lstat(here))?.kind is .Dir) {
+            found.push(path.clone())
+            continue
+        }
+        let listed = doing(reading, try std.sys.Fs.list_lossless(here))?
+        if listed.invalid.get_view(0) is .Some(name) { fail unspeakable(here, name.view_of()) }
+        for entry in listed.entries {
+            let inner = at(path, entry.name)
+            if !enters_hidden && is_hidden(inner) { hidden.push(inner.clone()) }
+            else if entry.kind is .Dir { ahead.push(inner.clone()) }
+            else { found.push(inner.clone()) }
+        }
+    }
+    hidden
+}

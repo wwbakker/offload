@@ -1,0 +1,23 @@
+namespace offload
+
+priv fn a_unit() -> Unit {
+    Unit {
+        name: "offload",
+        program: "/my \"own\" $$tools/100%/offload",
+        env: [Variable { name: "PATH", value: "/a b:/c&d<e>:/$$x%y" }],
+        log: "/state 5%/service.log",
+    }
+}
+
+test "systemd reads back what was meant" {
+    let lines = systemd_unit(a_unit()).lines()
+    assert lines.contains("ExecStart=\"/my \\\"own\\\" $$$$tools/100%%/offload\" serve")
+    assert lines.contains("Environment=\"PATH=/a b:/c&d<e>:/$$x%%y\"")
+    assert lines.contains("StandardError=append:/state 5%%/service.log")
+}
+
+test "launchd reads back what was meant" {
+    let text = launchd_agent(a_unit())
+    assert text.contains("<string>/my \"own\" $$tools/100%/offload</string><string>serve</string>")
+    assert text.contains("<key>PATH</key><string>/a b:/c&amp;d&lt;e&gt;:/$$x%y</string>")
+}

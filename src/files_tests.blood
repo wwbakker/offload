@@ -1,0 +1,60 @@
+namespace offload
+
+priv fn rules(include: Vec<str>, exclude: Vec<str>) -> Files { Files { include: include.clone(), exclude: exclude.clone() } }
+
+test "hidden files go when git knows them" {
+    let listing = Listing {
+        tracked: [".prettierrc", ".github/ci.yml", "src/a"],
+        new: ["src/b", ".env", ".cache/x/y", ".github/new.yml", ".github/.key", "src/.tmp/z"],
+        ignored: ["node_modules"],
+    }
+    let chosen = select(listing, [], rules([], []))
+    assert chosen.source == [".github/ci.yml", ".github/new.yml", ".prettierrc", "src/a", "src/b"]
+    assert chosen.left_out == [".cache", ".env", ".github/.key", "node_modules", "src/.tmp"]
+}
+
+test "what is included is kept apart and not called left out" {
+    let listing = Listing { tracked: ["a", "docs/x", "token"], ignored: [".env.test", "dist"] }
+    let chosen = select(listing, [".env.test", "token"], rules([".env.test", "token"], ["docs"]))
+    assert chosen.source == ["a"]
+    assert chosen.included == [".env.test", "token"]
+    assert chosen.left_out == ["dist"]
+}
+
+test "earlier results are never sent nor mentioned" {
+    let listing = Listing { ignored: [".offload"], new: [".offload/a"] }
+    assert select(listing, [], rules([], [])) == Selection {}
+}
+
+test "a folder without git gives all that is not hidden" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(at(root, "a/.b"))?
+        for file in ["a/c", "a/.b/d", ".e"] { write_text(at(root, file), "")? }
+        let chosen = collect(root, rules([], []))?
+        assert chosen.source == ["a/c"]
+        assert chosen.left_out == [".e", "a/.b"]
+    }
+}
+
+test "git says what is tracked, new, deleted or ignored, also in a repository inside" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let inner = at(root, "inner")
+        std.sys.Fs.make_dir_all(at(root, "dist"))?
+        std.sys.Fs.make_dir_all(inner)?
+        for file in ["gone", "kept", "new", "dist/x", "inner/deep"] { write_text(at(root, file), "")? }
+        write_text(at(root, ".gitignore"), "dist\n")?
+        assert git(root, ["init", "-q"])?.is_fine()
+        assert git(inner, ["init", "-q"])?.is_fine()
+        assert git(root, ["add", "gone", "kept", ".gitignore"])?.is_fine()
+        std.sys.Fs.remove(at(root, "gone"))?
+        let chosen = collect(root, rules([], []))?
+        assert chosen.source == [".gitignore", "inner/deep", "kept", "new"]
+        assert chosen.left_out == ["dist"]
+    }
+}

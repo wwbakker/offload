@@ -1,0 +1,73 @@
+namespace offload
+
+priv struct Reader { journals: Shared<Mutex<Journals>>, path: str }
+
+priv fn all_of(move reader: Reader) -> Vec<u8> needs { std.sys.Fs } {
+    let Reader { journals, path } = move reader
+    let seen: Vec<u8> = []
+    let done = try follow_journal(journals, path, { bytes => seen.push_bytes(bytes) })
+    release_journals(move journals)
+    if done is .Err(_) { [] } else { seen }
+}
+
+priv fn start_reading(journals: view Shared<Mutex<Journals>>, path: str) -> Option<std.sys.Thread<Vec<u8>>> needs { std.sys.Threads, std.sys.Fs } {
+    match std.sys.Thread.spawn(Reader { journals: journals.share(), path: path.clone() }, { move reader => all_of(move reader) }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            let Reader { journals, .. } = move arg
+            release_journals(move journals)
+            .None
+        }
+    }
+}
+
+priv fn seen_by(move thread: Option<std.sys.Thread<Vec<u8>>>) -> Vec<u8> {
+    match move thread { .Some(thread) => std.sys.Thread.join(move thread), .None => [] }
+}
+
+test "who follows gets all of it, whenever they start" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = at(dir.path(), "j")
+        let journals = Journals.new()?
+        defer release_journals(move journals)
+        create_journal(journals, path)?
+        let early = start_reading(journals, path)
+        let written = try { for part in 0..50 { let block: Vec<u8> = Vec.filled(1000, part.to_u8()); write_journal(journals, path, .Stdout, block)? } }
+        let halfway = start_reading(journals, path)
+        sleep_ms(20)
+        let noted = try write_event(journals, path, .Started)
+        close_journal(journals, path)
+        let after = start_reading(journals, path)
+        let seen = [seen_by(move early), seen_by(move halfway), seen_by(move after)]
+        let all = std.sys.Fs.read(path)?
+        assert written is .Ok(_) && noted is .Ok(_)
+        assert all.len() == 50 * 1005 + 5 + 9
+        assert seen[0] == all && seen[1] == all && seen[2] == all
+        assert last_event(path)? == (.Some(.Started), all.len())
+    }
+}
+
+test "a journal that was cut off can still say its end" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = at(dir.path(), "j")
+        let journals = Journals.new()?
+        defer release_journals(move journals)
+        create_journal(journals, path)?
+        write_event(journals, path, .Started)?
+        let before = std.sys.Fs.lstat(path)?.len
+        for half in ["\u{1}\u{9}", "\u{1}\u{9}\0\0\0abc"] {
+            append_to(path, std.bytes.of_str(half))?
+            let (last, whole) = last_event(path)?
+            assert last == .Some(.Started) && whole == before
+            cut_off(path, whole)?
+            assert std.sys.Fs.lstat(path)?.len == before
+        }
+        write_event(journals, path, .Ended(.Lost))?
+        assert last_event(path)?.0 == .Some(.Ended(.Lost))
+    }
+}

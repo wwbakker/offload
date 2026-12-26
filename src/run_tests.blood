@@ -1,0 +1,72 @@
+namespace offload
+
+test "setup may name files and folders that are sent" {
+    let source: Vec<str> = ["a.lock", "sub/x", "subway"]
+    let fine = try check_setup(Setup { run: "", files: ["a.lock", "sub"] }, source)
+    assert fine is .Ok(_)
+    let missing = try check_setup(Setup { run: "", files: ["a.lock", "s"] }, source)
+    assert missing == .Err(Failure.SetupFileMissing("s"))
+}
+
+test "a long list of what was left out is cut" {
+    assert left_out_line([]) is .None
+    assert left_out_line([".env", "dist"]) == .Some("not included: .env, dist")
+    assert left_out_line(["a/node_modules", "b/node_modules", "node_modules", "z/dist"])
+        == .Some("not included: z/dist, node_modules (3x)")
+    assert left_out_line(["1", "2", "3", "4", "5", "6", "7", "8"]) == .Some("not included: 1, 2, 3, 4, 5, 6 and 2 more")
+}
+
+test "what another machine calls a job is no path" {
+    assert is_job_name("ab3de")
+    assert !is_job_name("") && !is_job_name("../a") && !is_job_name("a/b") && !is_job_name(".")
+}
+
+/// Give a job to a service that says these, whatever it hears. Answers what came of it, and what the service heard.
+priv fn submitted_to(dir: str, move entries: Vec<Entry>, answers: Vec<Submitting>) -> (Result<str, Failure>, std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, Unheard }
+{
+    let (a, b) = std.sys.Unix.pair()?
+    let caller = Link.over(move a)
+    defer caller.close()
+    let service = Link.over(move b)
+    defer service.close()
+    for answer in answers { service.send(answer)? }
+    let spec = Spec {
+        project: "p", root: dir.clone(), inside: "", environment: "FROM a", arch: .None, env: [], command: ["a"], out: [], verbose: false,
+        entries: move entries,
+    }
+    let went = try submit(mut caller, spec, .None)
+    std.sys.Net.shutdown_write(caller.fd)?
+    let heard = std.bytes.Bytes.new()
+    let _ = service.next()?
+    while service.next()? is .Some(frame) { heard.push_bytes(frame.bytes) }
+    (move went, heard)
+}
+
+test "a service gets the files of the project, and nothing a link points to" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("offload")?
+        defer std.test.TempDir.close_quiet(move dir)
+        write_text(at(dir.path(), "secret"), "very secret")?
+        write_text(at(dir.path(), "file"), "content")?
+        std.sys.Fs.symlink("secret", at(dir.path(), "link"))?
+        let file = Entry { path: "file", mode: 0o644, modified: 1, included: false, content: .File("") }
+        let link = Entry { path: "link", mode: 0o777, modified: 1, included: false, content: .Link("secret") }
+
+        let (went, heard) = submitted_to(dir.path(), [file.clone(), link.clone()], [.Need([0]), .Accepted("abc")])?
+        assert went is .Ok("abc") && heard.view_of() == b"content"
+        let (went, heard) = submitted_to(dir.path(), [file.clone(), link.clone()], [.Need([1]), .Accepted("abc")])?
+        assert went is .Err(_) && heard.is_empty()
+        // It was a file when it was listed. Now it is gone, as far as the service is told.
+        link.content = .File("")
+        let (went, heard) = submitted_to(dir.path(), [link], [.Need([0]), .Accepted("abc")])?
+        assert went is .Ok("abc") && heard.view_of() == b"null"
+        // Nor what is not there, too much of it, or without an end.
+        let (went, _) = submitted_to(dir.path(), [file.clone()], [.Need([1])])?
+        assert went is .Err(_)
+        let (went, _) = submitted_to(dir.path(), [file.clone()], [.Need([0, 0])])?
+        assert went is .Err(_)
+        let (went, _) = submitted_to(dir.path(), [file.clone()], [Submitting.Need([0]) for _ in 0..ROUNDS + 1])?
+        assert went is .Err(_)
+    }
+}
