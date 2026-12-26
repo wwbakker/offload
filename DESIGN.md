@@ -242,6 +242,9 @@ All of the above, for Linux and macOS. The Rust version was tried between a Linu
 (arm64) in one home network, both with Podman, and all but the last paragraph was measured with it. The Mac takes 0.8 s
 for the smallest job.
 
+The version in Blood passes its tests on both, a service that is installed with `systemd` or `launchd` included. The Mac ran jobs
+for the Linux machine with it, given by either version: output, exit code, results and Ctrl-C are as they are here.
+
 Tried with the unit tests of a project of 1,500 files (3,207 tests), which use all threads by themselves:
 
 | | Time |
@@ -268,5 +271,4 @@ itself uses 5 MB. The Rust version did the same on that machine, but for the big
 
 Not tried yet:
 
-- The version in Blood on macOS: its tests, and a service that is installed with `launchd`.
 - A job goes on when the network drops, as it does now when its caller is killed.
